@@ -32,8 +32,7 @@ if not exist "bin\obj\dtsx-decode" mkdir "bin\obj\dtsx-decode"
 if not exist "bin\obj\dcadec" mkdir "bin\obj\dcadec"
 del /q "bin\obj\dtsx-decode\*.obj" "bin\obj\dcadec\*.obj" 2>nul
 
-rem The decoder no longer embeds DTSXDecoder.dll: P2 decoding is internal and
-rem the native oracle is loaded from an external file only when requested.
+rem P2 uses the internal decoder by default.
 
 cl /nologo /O2 /W0 /TC /D_CRT_SECURE_NO_WARNINGS ^
   /D_USE_MATH_DEFINES /DNDEBUG /Ithird_party\dcadec ^

@@ -300,7 +300,7 @@ void print_help() {
         << "      --render MODE      objects, objects-only or bed; default objects\n"
         << "      --upmix            PARMA guided/blind upmix to 5.1.4/7.1.4\n"
         << "      --p2-decoder MODE  default internal-only (no DLL); internal (DLL comparison/fallback); dll\n"
-        << "      --p2-oracle-dll P  External DTSXDecoder.dll for --p2-decoder dll/internal\n"
+        << "      --p2-oracle-dll P  External reference decoder for --p2-decoder dll/internal\n"
         << "      --imax-dsp         Recovered AVRx0 70 Hz LFE/bass profile\n"
         << "      --imax-small LIST  Small speakers: all, none or FL,FR,...; default all\n"
         << "      --overwrite        Replace existing output\n"

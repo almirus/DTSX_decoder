@@ -62,9 +62,7 @@
 namespace dtsx_decode {
 namespace {
 
-// The embedded DTSXDecoder.dll oracle exists only in the Windows build.  The
-// internal ACE decoder below is fully portable and is the product default, so a
-// non-Windows build compiles the same translation unit without the oracle.
+// The optional external reference decoder is available on Windows.
 #ifdef _WIN32
 using NativeGetSize = unsigned(__cdecl*)(int);
 using NativeCreate = int(__cdecl*)(void**, int, void*);
@@ -92,10 +90,7 @@ Function native_function(HMODULE module, std::uintptr_t rva) {
         reinterpret_cast<std::uintptr_t>(module) + rva);
 }
 
-// The native oracle is the differential reference for the regression gates, not
-// a decoding dependency: the internal ACE decoder below produces authoritative
-// PCM on its own.  It is therefore an external file instead of an embedded
-// resource, so the shipped decoder contains no DTSXDecoder.dll at all.
+// Resolve the external reference decoder used by the optional P2 backends.
 [[nodiscard]] std::filesystem::path resolve_p2_oracle_path(
     const std::filesystem::path& configured) {
     // LoadLibraryExW rejects the LOAD_LIBRARY_SEARCH_* flags with a relative
@@ -144,7 +139,7 @@ Function native_function(HMODULE module, std::uintptr_t rva) {
         const std::array<std::filesystem::path, 3> candidates{{
             directory / L"DTSXDecoder.dll",
             // Repository build layout: bin\Release\dtsx-decode.exe next to
-            // bin\win\x64\DTSXDecoder.dll.
+            // Look in the checkout's platform-specific binary directory.
             directory / L".." / L"win" / L"x64" / L"DTSXDecoder.dll",
             // Regression harnesses are built into out\, so one level up plus
             // bin\win\x64 reaches the same repository location.
@@ -158,10 +153,8 @@ Function native_function(HMODULE module, std::uintptr_t rva) {
         }
     }
     throw std::runtime_error(
-        "the native P2 oracle DTSXDecoder.dll is not embedded and was not "
-        "found; pass --p2-oracle-dll PATH or set DTSX_P2_ORACLE_DLL to enable "
-        "--p2-decoder dll/internal (the default --p2-decoder internal-only "
-        "needs no oracle)");
+        "could not find the external P2 decoder; pass --p2-oracle-dll PATH "
+        "or set DTSX_P2_ORACLE_DLL for --p2-decoder dll/internal");
 }
 #endif // _WIN32
 
@@ -635,8 +628,7 @@ public:
 #else
         (void)internal_pcm_requested;
         throw std::runtime_error(
-            "the embedded DTSXDecoder.dll P2 oracle is only available on "
-            "Windows; use --p2-decoder internal-only (the default)");
+            "the external P2 decoder requires Windows; use --p2-decoder internal-only");
 #endif
     }
 
@@ -1224,8 +1216,7 @@ public:
         (void)sample_rate;
         (void)recover_codec_errors;
         throw std::logic_error(
-            "the embedded DTSXDecoder.dll P2 oracle is only available on "
-            "Windows; use --p2-decoder internal-only (the default)");
+            "the external P2 decoder requires Windows; use --p2-decoder internal-only");
 #endif
     }
 
@@ -3297,7 +3288,7 @@ void decode_p2_stream(
     } else if (options.p2_internal) {
         std::cerr << "P2 backend: internal ACE (DLL fallback enabled)\n";
     } else {
-        std::cerr << "P2 backend: external DTSXDecoder.dll (oracle)\n";
+        std::cerr << "P2 backend: external reference decoder\n";
     }
     ProgressReporter progress;
     std::error_code size_error;

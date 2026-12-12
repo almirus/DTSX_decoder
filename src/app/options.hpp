@@ -49,8 +49,8 @@ struct Options {
     bool upmix = false;
     bool imax_dsp = false;
     // DTS-UHD (P2) decoding uses the internal ACE decoder by default and never
-    // loads a native oracle. `--p2-decoder dll` still selects an external
-    // DTSXDecoder.dll as a differential oracle, and `--p2-decoder internal`
+    // loads a native oracle. `--p2-decoder dll` selects an external
+    // reference decoder, and `--p2-decoder internal`
     // keeps it available for per-access-unit comparison. Nothing is embedded.
     bool p2_internal = true;
     bool p2_without_oracle = true;

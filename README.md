@@ -55,12 +55,10 @@ are outside the currently supported CLI scope.
   `m4a`, `m2ts`). Raw `.dts`/`.dtshd` elementary streams are parsed and decoded
   internally and need no FFmpeg.
 
-DTS-UHD (P2) decoding is DLL-free on every platform: it uses the internal ACE
-decoder and ships no `DTSXDecoder.dll`. The native decoder is only a
-differential oracle, is never used for PCM, and is loaded from an external file
-when explicitly requested with `--p2-decoder dll`/`internal` plus
-`--p2-oracle-dll PATH` (or `DTSX_P2_ORACLE_DLL`); it is compiled out of
-non-Windows builds entirely. `tools/regression/p2_internal_only_linux.sh` and
+DTS-UHD (P2) uses the internal ACE decoder by default on every platform.
+On Windows, `--p2-decoder dll`/`internal` can use an external reference
+decoder configured with `--p2-oracle-dll PATH` or `DTSX_P2_ORACLE_DLL`.
+`tools/regression/p2_internal_only_linux.sh` and
 `tools/regression/p2_internal_only_corpus.ps1` verify that the internal decoder
 reproduces the native oracle's PCM24 bit-for-bit. DTS Core, DTS-HD and legacy
 DTS:X (ExSS/XLL object audio) decode the same on both platforms.
@@ -195,8 +193,8 @@ film_7.1.wav
 | `--objects-output-bed` | Только с `--objects-output-dir`: добавить `bed.wav` и `bed.json` — многоканальный bed без объектов для будущего object-viewer. |
 | `--imax-dsp` | Только для потока с IMAX Type1 Certified Content применить восстановленный AVRx0-профиль: 70 Гц, относительный LFE trim +10 дБ и bass collection из каналов Small. |
 | `--imax-small LIST` | Конфигурация физических колонок для `--imax-dsp`: `all` (по умолчанию), `none` или имена через запятую, например `FC,SL,SR`. Small-канал проходит HP4 70 Гц, а его LP4-бас суммируется в LFE; Large остаётся полнополосным. |
-| `--p2-decoder MODE` | По умолчанию `internal-only`: PCM декодируется собственным ACE/MDCT → STL/DRC/LnD → limiter; `DTSXDecoder.dll` в поставку не входит и для декодирования не нужна. `dll` использует внешнюю native-библиотеку как oracle, `internal` — как эталон для пофреймового сравнения с fallback. Приёмочные регрессии `tools/regression/p2_internal_only_corpus.ps1` (Windows) и `tools/regression/p2_internal_only_linux.sh` (POSIX) проверяют P2-потоки в девяти выходных конфигурациях от mono до 7.1.4: PCM собственного декодера побитово совпадает с native oracle, включая muted и восстановленные после ошибки ACE access units. На не-Windows сборках oracle отсутствует, а `--p2-decoder dll`/`internal` завершаются явной ошибкой. Общий layout engine, преобразование частоты, динамический object mix и другие неподдержанные геометрии завершают `internal-only` явной ошибкой. Ошибка ACE внутри потока не завершает декодирование: как и native `dtsx_decoder_process`, кадр не выдаёт PCM и поток продолжается со следующего sync frame. |
-| `--p2-oracle-dll PATH` | Путь к внешней `DTSXDecoder.dll` для `--p2-decoder dll`/`internal`. Если не задан, используется `DTSX_P2_ORACLE_DLL`, затем `DTSXDecoder.dll` рядом с исполняемым файлом и `..\win\x64\DTSXDecoder.dll`. Для декодирования по умолчанию не требуется. |
+| `--p2-decoder MODE` | По умолчанию `internal-only` декодирует PCM через ACE/MDCT → STL/DRC/LnD → limiter. На Windows режим `dll` использует внешний декодер, а `internal` использует его для пофреймового сравнения и как резервный вариант. Регрессии проверяют побитовое совпадение PCM в девяти раскладках от mono до 7.1.4, включая заглушённые кадры и восстановление после ошибки ACE. Неподдерживаемые раскладки, преобразование частоты и сведение динамических объектов в `internal-only` вызывают ошибку. После ошибки внутри потока декодирование возобновляется со следующего sync frame. |
+| `--p2-oracle-dll PATH` | Путь к внешнему декодеру для режимов `--p2-decoder dll` и `internal`. Путь также можно задать через `DTSX_P2_ORACLE_DLL`. |
 | `--overwrite` | Разрешить замену существующего выходного файла. Без флага существующий файл сохраняется. |
 | `--verbose` | Показать probe-информацию, channel order и запускаемые дочерние процессы. |
 | `--help` | Показать справку и успешно завершить работу. |
@@ -299,8 +297,7 @@ README и лицензиями доступен в Artifacts в течение 3
 Releases сохраняются независимо от срока хранения Artifacts.
 
 Linux поддерживает DTS Core, DTS-HD, legacy DTS:X с объектным аудио ExSS/XLL и
-DTS-UHD/P2. P2 декодируется внутренним ACE-декодером; `DTSXDecoder.dll` в
-поставку не входит и на Linux вообще не компилируется. Совпадение PCM между
+DTS-UHD/P2 через внутренний ACE-декодер. Совпадение PCM между
 Windows- и Linux-сборками проверяет `tools/regression/p2_internal_only_linux.sh`.
 
 Проверка форматирования и состава исходников:

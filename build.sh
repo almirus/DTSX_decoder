@@ -1,8 +1,6 @@
 #!/bin/sh
 # Linux (POSIX) build (g++ or clang++ with C++17). Output: bin/Release/dtsx-decode (override with $1).
-# DTS-UHD (P2) is decoded by the internal ACE decoder and needs no Windows
-# runtime; only the optional embedded DTSXDecoder.dll oracle is Windows-only and
-# is compiled out of this translation unit.
+# DTS-UHD (P2) uses the internal ACE decoder on Linux.
 set -eu
 cd "$(dirname "$0")"
 OUT=${1:-bin/Release/dtsx-decode}
