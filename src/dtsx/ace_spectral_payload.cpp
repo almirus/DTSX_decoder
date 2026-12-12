@@ -1,3 +1,4 @@
+#include "dtsx/ace_waveform_geometry.hpp"
 #include "dtsx/ace_spectral_payload.hpp"
 
 #include "dtsx/ace_beta_table.generated.hpp"
@@ -6,6 +7,10 @@
 #include "dtsx/ace_scalar_dequant.hpp"
 #include "dtsx/ace_vq.hpp"
 #include "dtsx/ace_stream.hpp"
+#include "dtsx/ace_smoothing_i32.hpp"
+#include "dtsx/ace_shf_controller_i32.hpp"
+#include "dtsx/ace_tf_i32.hpp"
+#include "dtsx/ace_stereo_i32.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -19,7 +24,7 @@ namespace {
 
 std::int32_t tf_reshape_mode(
     const std::uint32_t block_count,
-    const bool short_transform) noexcept {
+    const bool short_transform, const unsigned format = 0U) noexcept {
     std::uint32_t count = block_count == 0U ? 1U : block_count;
     if ((count & (count - 1U)) != 0U) {
         return 0;
@@ -29,7 +34,7 @@ std::int32_t tf_reshape_mode(
         count >>= 1U;
         ++log;
     }
-    return log - (short_transform ? 3 : 0);
+    return log - (short_transform ? 3 - static_cast<int>(format) : 0);
 }
 
 std::uint32_t shifted_time_slots(
@@ -314,7 +319,11 @@ bool hadamard_reshape(
     }
     if (mode <= -1) {
         reverse_stage(live, dest.data());
-        const std::int32_t limit = -mode < 2 ? 2 : -mode;
+        // Sony DTSAceBandDequant_Hadamard (A850C): a4 == -1 jumps
+        // straight to the final scale/copy after the first reverse stage.
+        // An extra stage merges another frequency pair and changes both
+        // the time lattice and the SHF source stored for later bands.
+        const std::int32_t limit = -mode;
         for (std::int32_t stage = 1; stage < limit; ++stage) {
             if ((stage & 1) != 0) {
                 reverse_stage(dest.data(), scratch.data());
@@ -360,6 +369,36 @@ void inverse_tf_transpose(
 }
 
 } // namespace
+
+bool ace_pack_spectral_frame_i32(
+    const std::uint32_t sample_rate,
+    const std::vector<std::vector<std::int32_t>>& bands,
+    std::vector<std::int32_t>& coefficients) noexcept {
+    AceWaveformGeometry geometry;
+    return geometry.initialize(sample_rate, 1024U, 10U)
+        && ace_pack_spectral_frame_i32(geometry, bands, coefficients);
+}
+
+bool ace_pack_spectral_frame_i32(
+    const AceWaveformGeometry& geometry,
+    const std::vector<std::vector<std::int32_t>>& bands,
+    std::vector<std::int32_t>& coefficients) noexcept {
+    AceWaveformGeometry expected;
+    if (!expected.initialize(geometry.sample_rate, geometry.samples, geometry.exponent)
+        || expected.format != geometry.format || expected.blocks != geometry.blocks
+        || expected.bounds != geometry.bounds || bands.empty() || bands.size() > 22U) return false;
+    for (unsigned band = 0; band < bands.size(); ++band) {
+        const auto count = geometry.band_size(band);
+        const auto start = geometry.band_start(band);
+        if (count == 0U || bands[band].size() != count || start > geometry.samples
+            || count > geometry.samples - start) return false;
+    }
+    std::vector<std::int32_t> packed(geometry.samples, 0);
+    for (unsigned band = 0; band < bands.size(); ++band)
+        std::copy(bands[band].begin(), bands[band].end(), packed.begin() + geometry.band_start(band));
+    coefficients = std::move(packed);
+    return true;
+}
 
 bool ace_pack_spectral_frame(
     const std::uint32_t sample_rate,
@@ -568,7 +607,7 @@ void ace_shf_stereo_to_ms_mono_transition(
 }
 
 bool ace_shf_prepare_src_slice(
-    const std::vector<std::vector<float>>* previous,
+    const std::vector<std::vector<float>>* initial_plane,
     const std::vector<std::vector<float>>& this_au,
     const std::uint32_t band,
     const std::size_t count,
@@ -579,13 +618,13 @@ bool ace_shf_prepare_src_slice(
     }
     const auto plane_at =
         [&](const std::uint32_t index) -> const std::vector<float>* {
-        if (index < band && index < this_au.size()
+        if (index < this_au.size()
             && !this_au[index].empty()) {
             return &this_au[index];
         }
-        if (previous != nullptr && index < previous->size()
-            && !(*previous)[index].empty()) {
-            return &(*previous)[index];
+        if (initial_plane != nullptr && index < initial_plane->size()
+            && !(*initial_plane)[index].empty()) {
+            return &(*initial_plane)[index];
         }
         return nullptr;
     };
@@ -601,11 +640,11 @@ bool ace_shf_prepare_src_slice(
     const std::size_t need = offset + count;
     std::vector<float> concat;
     concat.reserve(need);
-    const std::uint32_t previous_bands = previous != nullptr
-        ? static_cast<std::uint32_t>(previous->size()) : 0U;
+    const std::uint32_t initial_bands = initial_plane != nullptr
+        ? static_cast<std::uint32_t>(initial_plane->size()) : 0U;
     const std::uint32_t this_bands =
         static_cast<std::uint32_t>(this_au.size());
-    const std::uint32_t total = std::max(previous_bands, this_bands);
+    const std::uint32_t total = std::max(initial_bands, this_bands);
     for (std::uint32_t index = 0U;
          index < total && concat.size() < need; ++index) {
         const std::vector<float>* plane = plane_at(index);
@@ -619,6 +658,94 @@ bool ace_shf_prepare_src_slice(
     }
     out.assign(concat.begin() + static_cast<std::ptrdiff_t>(offset),
         concat.begin() + static_cast<std::ptrdiff_t>(need));
+    return true;
+}
+
+bool ace_shf_prepare_source(
+    AceShfSourceState& state,
+    const std::vector<std::vector<float>>& initial_plane,
+    const std::vector<std::vector<float>>& left,
+    const std::vector<std::vector<float>>& right,
+    const std::vector<std::vector<float>>& work_left,
+    const std::vector<std::vector<float>>& work_right,
+    const std::uint32_t band, const std::uint32_t coding,
+    const std::uint32_t transform_size, const std::uint32_t allocation,
+    const std::uint32_t conditioning, const bool positive_tf_mode,
+    std::vector<float>& source_left, std::vector<float>& source_right) noexcept {
+    source_left.clear();
+    source_right.clear();
+    if (band >= initial_plane.size()
+        || (transform_size == 0U || transform_size > 8U || (transform_size & (transform_size - 1U)) != 0U) || coding > 3U) {
+        return false;
+    }
+    const std::size_t count = initial_plane[band].size();
+    std::size_t start = 0U;
+    for (std::uint32_t prior = 0U; prior < band; ++prior) {
+        start += initial_plane[prior].size();
+    }
+    const std::uint32_t channels = coding == 0U ? 1U : 2U;
+    // 9F2D0: a dense previous band restores the adjacent source. Otherwise
+    // preserve the last selected band, including its empty-column mask.
+    if (start >= count && (state.previous_dense || state.source_band == 0U)) {
+        state.mask_active = false;
+        state.source_band = band;
+    }
+    if (transform_size != 1U && state.source_band < band) {
+        std::vector<float> candidate_left, candidate_right;
+        // Native coding >1 tests L and the working side plane (a1[3]);
+        // coding 0/1 tests only the working mid plane (a1[2]).
+        const auto& candidate_plane = coding > 1U ? left : work_left;
+        if (!ace_shf_prepare_src_slice(&initial_plane, candidate_plane,
+                band, count, candidate_left)
+            || (coding > 1U && !ace_shf_prepare_src_slice(&initial_plane,
+                work_right, band, count, candidate_right))) {
+            return false;
+        }
+        const std::size_t column_size = count / transform_size;
+        std::size_t active = count;
+        std::array<bool, 8> empty{};
+        for (std::uint32_t column = 0U; column < transform_size; ++column) {
+            bool nonzero = false;
+            for (std::size_t row = 0U; row < column_size; ++row) {
+                const std::size_t index = column + row * transform_size;
+                if (candidate_left[index] != 0.0F
+                    || (coding > 1U && candidate_right[index] != 0.0F)) {
+                    nonzero = true;
+                    break;
+                }
+            }
+            empty[column] = !nonzero;
+            if (!nonzero) { active -= column_size; }
+        }
+        if (active * channels < allocation) {
+            state.source_band = band;
+            state.empty_columns = empty;
+            state.mask_active = true;
+        }
+    }
+    state.previous_dense = count * channels < allocation;
+    if (state.source_band == 0U
+        || (conditioning == 3U && transform_size == 1U && !positive_tf_mode)) {
+        return true; // GetSrcBand returns null; K=0 must generate noise.
+    }
+    const bool working = coding != 2U;
+    if (!ace_shf_prepare_src_slice(&initial_plane,
+            working ? work_left : left, state.source_band, count, source_left)
+        || (coding != 0U && !ace_shf_prepare_src_slice(&initial_plane,
+            working ? work_right : right, state.source_band, count, source_right))) {
+        return false;
+    }
+    if (transform_size != 1U && state.mask_active) {
+        for (std::uint32_t column = 0U; column < transform_size; ++column) {
+            if (state.empty_columns[column]) {
+                for (std::size_t row = 0U; row < count / transform_size; ++row) {
+                    const std::size_t index = column + row * transform_size;
+                    source_left[index] = 0.0F;
+                    if (coding != 0U) { source_right[index] = 0.0F; }
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -647,6 +774,122 @@ bool ace_hadamard_butterfly_reference(
 
 namespace {
 
+std::vector<std::vector<float>> initial_shf_plane(
+    const std::uint32_t sample_rate, const std::uint32_t bands, const unsigned format) {
+    std::vector<std::vector<float>> plane;
+    plane.reserve(bands);
+    for (std::uint32_t band = 0U; band < bands; ++band) {
+        plane.emplace_back(ace_stream_band_size(sample_rate, band) >> format, 0.0F);
+    }
+    return plane;
+}
+
+struct IntegerSpectralPass final {
+    AceShfIntegerFrameState frame;
+    AceShfBandBoundaries bounds{};
+    AceShfLogNorms norms{};
+    std::vector<std::int32_t> scratch=std::vector<std::int32_t>(1024,0);
+    std::uint32_t seed=0U;
+    unsigned slots=1U, format=0U;
+    bool shf=false;
+
+    bool initialize(const AceStreamPrefix& prefix,const std::uint32_t sample_rate,
+                    const std::uint32_t initial_seed,const bool have_seed) noexcept {
+        AceWaveformGeometry geometry;
+        if (!geometry.initialize(sample_rate, prefix.stream_samples, prefix.short_transform ? 7U : 10U)
+            || geometry.format != prefix.stream_format) return false;
+        seed=initial_seed;slots=geometry.blocks;format=geometry.format;
+        bounds=geometry.bounds;
+        shf=prefix.spectral_hole_fill&&have_seed;
+        unsigned maximum_band=0U,maximum_count=0U;
+        for(unsigned band=0;band<22U;++band){
+            const auto count=geometry.band_size(band);
+            if(count==0U)return false;
+            if(count>maximum_count){maximum_count=count;maximum_band=band;}
+            for(unsigned channel=0;channel<2U;++channel){
+                const auto source_channel=prefix.stereo?channel:prefix.first_effective_channel;
+                if(source_channel>=2U)return false;
+                norms[channel*22U+band]=ace_unnormalize_lognorm_q10(
+                    prefix.refined_lognorm_q10[source_channel][band],sample_rate,band);
+            }
+        }
+        return frame.initialize(bounds,maximum_band,format);
+    }
+
+    bool begin(const AceStreamPrefix& prefix,const unsigned band,const unsigned coding,
+               const unsigned allocation) noexcept {
+        if(!shf)return true;
+        const auto tf=tf_reshape_mode(prefix.band_block_count[band],prefix.short_transform,prefix.stream_format);
+        return frame.begin_band(bounds,norms,format,band,band+1U==prefix.effective_bands?1U:0U,
+            coding,slots,static_cast<std::int32_t>(allocation),prefix.conditioning_level,tf>0?1U:0U);
+    }
+
+    bool channel(const AceStreamPrefix& prefix,const unsigned band,const unsigned index,
+                 const AceVqPayloadResult& vq,const bool fill_enabled,
+                 std::vector<std::int32_t>& spectrum,std::vector<std::int32_t>& filled) noexcept {
+        const auto tf=tf_reshape_mode(prefix.band_block_count[band],prefix.short_transform,prefix.stream_format);
+        if(!frame.fill_decoded_band(bounds,format,index,slots,tf,shf,fill_enabled,vq,spectrum,seed))return false;
+        filled=spectrum;
+        return ace_forward_tf_band_windows_i32(spectrum,scratch,slots,tf,bounds[band] >> format);
+    }
+};
+
+bool build_integer_mono_payload(const AceStreamPrefix& prefix,const std::uint32_t sample_rate,
+    const std::uint32_t initial_seed,const bool have_seed,AceSpectralPayload& payload) noexcept {
+    IntegerSpectralPass pass;
+    if(!pass.initialize(prefix,sample_rate,initial_seed,have_seed))return false;
+    auto tf_planes=payload.smoothed_vq_i32;
+    payload.filled_vq_i32.resize(tf_planes.size());
+    const std::vector<std::int32_t> unused;
+    for(unsigned band=0;band<tf_planes.size();++band){
+        if(!pass.begin(prefix,band,0U,payload.bands[band].allocation)
+            ||!pass.channel(prefix,band,0U,payload.vq_bands[band],true,tf_planes[band],payload.filled_vq_i32[band])
+            ||(pass.shf&&!pass.frame.store_band(pass.bounds,pass.norms,pass.format,tf_planes[band],unused)))return false;
+    }
+    auto spectra=tf_planes;
+    for(unsigned band=0;band<spectra.size();++band){
+        std::int32_t gain=0;
+        if(!ace_unnormalize_band_i32(spectra[band],ace_unnormalize_lognorm_q10(
+            payload.finalized_lognorm_q10[prefix.first_effective_channel][band],sample_rate,band),
+            band<prefix.effective_bands,gain))return false;
+        payload.linear_norm_q10[prefix.first_effective_channel][band]=gain;
+    }
+    payload.tf_spectra_i32=std::move(tf_planes);payload.spectra_i32=std::move(spectra);
+    payload.integer_final_seed=pass.seed;return true;
+}
+
+bool build_integer_stereo_payload(const AceStreamPrefix& prefix,const std::uint32_t sample_rate,
+    const std::uint32_t initial_seed,const bool have_seed,AceStereoSpectralPayload& payload) noexcept {
+    IntegerSpectralPass pass;
+    if(!pass.initialize(prefix,sample_rate,initial_seed,have_seed))return false;
+    for(unsigned band=0;band<payload.bands.size();++band){
+        auto& result=payload.bands[band];
+        auto left=result.left_vq_i32,right=result.right_vq_i32;
+        if(!pass.begin(prefix,band,result.coding,result.schedule.allocation))return false;
+        const bool fill_enabled=result.coding!=3U;
+        if(result.coding==2U||result.left_partition_first){
+            if(!pass.channel(prefix,band,0U,result.left_or_mid,fill_enabled,left,result.left_filled_i32)
+                ||!pass.channel(prefix,band,1U,result.right_or_side,fill_enabled,right,result.right_filled_i32))return false;
+        }else{
+            if(!pass.channel(prefix,band,1U,result.right_or_side,fill_enabled,right,result.right_filled_i32)
+                ||!pass.channel(prefix,band,0U,result.left_or_mid,fill_enabled,left,result.left_filled_i32))return false;
+        }
+        if((result.coding==1U||result.coding==3U)&&!ace_stereo_mid_side_revert_windows_i32(
+            left,right,result.mid_side_ratio.left_norm_q29,result.mid_side_ratio.right_norm_q29))return false;
+        if(pass.shf&&!pass.frame.store_band(pass.bounds,pass.norms,pass.format,left,right))return false;
+        result.left_tf_i32=left;result.right_tf_i32=right;
+        std::int32_t gain=0;
+        if(!ace_unnormalize_band_i32(left,ace_unnormalize_lognorm_q10(
+            payload.finalized_lognorm_q10[0][band],sample_rate,band),band<prefix.effective_bands,gain))return false;
+        payload.linear_norm_q10[0][band]=gain;
+        if(!ace_unnormalize_band_i32(right,ace_unnormalize_lognorm_q10(
+            payload.finalized_lognorm_q10[1][band],sample_rate,band),band<prefix.effective_bands,gain))return false;
+        payload.linear_norm_q10[1][band]=gain;
+        result.left_spectrum_i32=std::move(left);result.right_spectrum_i32=std::move(right);
+    }
+    payload.integer_final_seed=pass.seed;return true;
+}
+
 AceBandScheduleState ace_payload_schedule_state(
     const AceStreamPrefix& prefix,
     const std::size_t size,
@@ -654,9 +897,9 @@ AceBandScheduleState ace_payload_schedule_state(
     return AceBandScheduleState{
         static_cast<std::uint32_t>(size * 8U),
         static_cast<std::uint32_t>(position),
-        prefix.num_coded_bands, 0U, 0U, 0,
+        prefix.num_coded_bands, 0U, 0U, prefix.allocation_initial_balance,
         prefix.effective_channel_count,
-        prefix.high_resolution_vq};
+        prefix.high_resolution_vq, prefix.effective_bands};
 }
 
 std::array<std::uint32_t, 22> stereo_tail_allocation(
@@ -698,8 +941,8 @@ std::uint32_t clz32(std::uint32_t value) noexcept {
 
 std::uint32_t tf_buffer_start_div(
     const std::uint32_t band_start,
-    const bool short_transform) noexcept {
-    const std::uint32_t ntime = short_transform ? 8U : 1U;
+    const bool short_transform, const unsigned format = 0U) noexcept {
+    const std::uint32_t ntime = short_transform ? 8U >> format : 1U;
     const std::uint32_t half = ntime >> 1U;
     const std::uint32_t v12 = half == 0U ? 0U : 32U - clz32(half);
     if (v12 >= 32U) {
@@ -712,21 +955,21 @@ bool previous_band_for_fill(
     std::vector<float>& previous,
     const bool short_transform,
     const std::uint32_t block_count,
-    const std::uint32_t band_start) noexcept {
-    const std::int32_t mode = tf_reshape_mode(block_count, short_transform);
-    const std::uint32_t ntime = short_transform ? 8U : 1U;
+    const std::uint32_t band_start, const unsigned format = 0U) noexcept {
+    const std::int32_t mode = tf_reshape_mode(block_count, short_transform, format);
+    const std::uint32_t ntime = short_transform ? 8U >> format : 1U;
     return ace_time_frequency_reshape_buffer(
         previous, ntime, mode,
-        tf_buffer_start_div(band_start, short_transform));
+        tf_buffer_start_div(band_start, short_transform, format));
 }
 
 bool store_processed_band(
     std::vector<float>& band,
     const bool short_transform,
     const std::uint32_t block_count,
-    const std::uint32_t band_start) noexcept {
-    const std::int32_t mode = tf_reshape_mode(block_count, short_transform);
-    const std::uint32_t ntime = short_transform ? 8U : 1U;
+    const std::uint32_t band_start, const unsigned format = 0U) noexcept {
+    const std::int32_t mode = tf_reshape_mode(block_count, short_transform, format);
+    const std::uint32_t ntime = short_transform ? 8U >> format : 1U;
     return ace_time_frequency_reshape_native(
         band, ntime, mode, band_start);
 }
@@ -801,10 +1044,25 @@ void williamson_hadamard_4(float matrix[4][4], const float theta) noexcept {
     }
 }
 
+bool build_smoothed_integer_vq(const AceVqPayloadResult& vq,
+                               const std::uint32_t components,
+                               const std::uint32_t conditioning,
+                               std::vector<std::int32_t>& spectrum) noexcept {
+    std::vector<std::int32_t> assembled;
+    if (!ace_vq_assemble_vector_i32(vq, components, assembled)) return false;
+    for (const auto& leaf : vq.leaves) {
+        auto smoothed = leaf.normalized_i32;
+        if (!ace_in_band_smoothing_i32(smoothed, leaf.block_count, leaf.pulses, conditioning)) return false;
+        std::copy(smoothed.begin(), smoothed.end(), assembled.begin()
+            + static_cast<std::ptrdiff_t>(leaf.component_offset));
+    }
+    spectrum = std::move(assembled);
+    return true;
+}
+
 void apply_in_band_smoothing_vector(
     std::vector<float>& spectrum,
     const AceVqPayloadResult& vq,
-    const std::uint32_t groups,
     const std::uint32_t conditioning) noexcept {
     for (const AceVqLeaf& leaf : vq.leaves) {
         if (leaf.component_offset >= spectrum.size()
@@ -814,7 +1072,7 @@ void apply_in_band_smoothing_vector(
         ace_band_dequant_in_band_energy_smoothing(
             spectrum.data() + leaf.component_offset,
             leaf.components,
-            groups,
+            leaf.block_count,
             leaf.pulses,
             conditioning);
     }
@@ -840,7 +1098,7 @@ void apply_hole_fill_vector(
                 ? previous_data + leaf.component_offset : nullptr,
             leaf.components,
             leaf.pulses,
-            fill_enabled,
+            fill_enabled && leaf.hole_fill_enabled,
             leaf.gain,
             seed);
     }
@@ -963,17 +1221,20 @@ bool consume_ace_mono_spectral_payload(
     std::uint32_t sample_rate,
     const AceStreamPrefix& prefix,
     AceSpectralPayload& payload,
-    std::uint32_t* spectral_hole_fill_seed,
-    const std::vector<std::vector<float>>* previous_hole_fill) noexcept {
+    std::uint32_t* spectral_hole_fill_seed) noexcept {
+    const auto integer_initial_seed=spectral_hole_fill_seed?*spectral_hole_fill_seed:0U;
     payload = {};
     if (bytes == nullptr || size == 0U || prefix.stereo
         || prefix.coding_mode == AceCodingMode::Off
-        || prefix.num_coded_bands == 0U
+        || prefix.effective_bands == 0U
         || prefix.num_coded_bands > prefix.effective_bands
         || prefix.effective_bands > prefix.allocation.size()
         || prefix.spectral_payload_bit_offset > size * 8U) {
         return false;
     }
+    AceWaveformGeometry geometry;
+    if (!geometry.initialize(sample_rate, prefix.stream_samples, prefix.short_transform ? 7U : 10U)
+        || geometry.format != prefix.stream_format) return false;
     payload.short_transform = prefix.short_transform;
     payload.band_block_count = prefix.band_block_count;
     AceBitReader source(bytes, size);
@@ -982,14 +1243,21 @@ bool consume_ace_mono_spectral_payload(
     }
     AceBandScheduleState schedule_state = ace_payload_schedule_state(
         prefix, size, source.position());
-    payload.bands.reserve(prefix.num_coded_bands);
-    payload.vq_bands.reserve(prefix.num_coded_bands);
-    payload.spectra.reserve(prefix.num_coded_bands);
+    payload.bands.reserve(prefix.effective_bands);
+    payload.vq_bands.reserve(prefix.effective_bands);
+    payload.spectra.reserve(prefix.effective_bands);
     const std::size_t begin = source.position();
 
-    for (std::uint32_t band = 0U; band < prefix.num_coded_bands; ++band) {
-        const std::uint32_t components = ace_stream_band_size(sample_rate, band);
-        const std::int32_t log_n = ace_log_band_size_q4(sample_rate, band);
+    // Sony Process uses a1[1] (effective band count) as the loop bound;
+    // a1[9] (coded count) only enables allocation from the running balance.
+    // Zero-bit bands still run SHF, reshape, StoreCurrentBand and gain.
+    for (std::uint32_t band = 0U; band < prefix.effective_bands; ++band) {
+        const std::uint32_t components = geometry.band_size(band);
+        const std::int32_t log_n = geometry.log_band_size_q4(band);
+        // CD381/CCCE0: initial remaining depth is3+HR-format. The ratio
+        // log argument includes16*(remaining_depth-HR)-48 in addition
+        // to CAB50's format subtraction. Stereo beta uses CAB50 alone.
+        const auto vq_log_n = log_n - static_cast<int>(16U * prefix.stream_format);
         if (components == 0U || log_n < 0 || prefix.band_block_count[band] == 0U) {
             payload.failed_band = band;
             payload.failed_bit_offset = source.position();
@@ -998,8 +1266,9 @@ bool consume_ace_mono_spectral_payload(
         // Calculate the exact native allocation for this band without moving
         // state; its consumed amount is known only after the recursive VQ
         // codeword has been read.
-        const std::uint32_t remaining_bands = schedule_state.coded_bands
-            - schedule_state.current_band;
+        const bool coded = band < prefix.num_coded_bands;
+        const std::uint32_t remaining_bands = coded
+            ? schedule_state.coded_bands - schedule_state.current_band : 0U;
         if (schedule_state.used_bits > schedule_state.total_bits
             || schedule_state.deferred_reserve_bits
                 > schedule_state.total_bits - schedule_state.used_bits) {
@@ -1009,7 +1278,7 @@ bool consume_ace_mono_spectral_payload(
         }
         const std::uint32_t remaining = schedule_state.total_bits
             - schedule_state.used_bits - schedule_state.deferred_reserve_bits;
-        const std::int64_t desired = static_cast<std::int64_t>(
+        const std::int64_t desired = !coded ? 0 : static_cast<std::int64_t>(
             prefix.allocation[band]) + ace_distribute_running_balance(
                 schedule_state.running_balance, remaining_bands);
         const std::uint32_t allocation = desired <= 0 ? 0U
@@ -1021,10 +1290,10 @@ bool consume_ace_mono_spectral_payload(
         const std::size_t before = source.position();
         if (!ace_vq_consume_split_vector(
                 source, allocation, remaining, components,
-                // Native ProcessOneBand is invoked with a8=1; the parsed
-                // band-block count controls the surrounding scheduler, not
-                // the VQ leaf recursion depth for this call.
-                1U, log_n, 0U,
+                // ProcessOneBand a8 is SHF enable, not the split block
+                // count. sub_9E680 receives v33=1<<(log2(ntime)+TFmode),
+                // exactly this band's parsed TF block count.
+                prefix.band_block_count[band], vq_log_n, prefix.stream_format,
                 prefix.high_resolution_vq, result)) {
             payload.failed_band = band;
             payload.failed_bit_offset = source.position();
@@ -1056,57 +1325,60 @@ bool consume_ace_mono_spectral_payload(
         payload.vq_bands.push_back(std::move(result));
         payload.spectra.push_back(std::move(spectrum));
     }
+    payload.smoothed_vq_i32.resize(payload.spectra.size());
     for (std::size_t band = 0U; band < payload.spectra.size(); ++band) {
+        if (!build_smoothed_integer_vq(payload.vq_bands[band],
+                static_cast<std::uint32_t>(payload.spectra[band].size()),
+                prefix.conditioning_level, payload.smoothed_vq_i32[band])) {
+            payload.failed_band = static_cast<std::uint32_t>(band);
+            payload.failed_bit_offset = source.position();
+            return false;
+        }
         apply_in_band_smoothing_vector(
             payload.spectra[band],
             payload.vq_bands[band],
-            ace_band_dequant_in_band_smoothing_groups(
-                prefix.short_transform,
-                tf_reshape_mode(
-                    prefix.band_block_count[band], prefix.short_transform)),
             prefix.conditioning_level);
     }
     std::uint32_t fill_band_start = 0U;
-    if (prefix.spectral_hole_fill && spectral_hole_fill_seed != nullptr) {
-        payload.hole_fill_state.assign(
-            payload.spectra.size(), std::vector<float>{});
-        for (std::size_t band = 0U; band < payload.spectra.size(); ++band) {
+    // StoreCurrentBand's source plane has sqrt(BandSize) scaling, separate
+    // from the TF spectrum subsequently passed to scalar UnNormalize.
+    const auto initial_plane = initial_shf_plane(sample_rate, prefix.effective_bands, prefix.stream_format);
+    AceShfSourceState shf_source;
+    const std::vector<std::vector<float>> no_right;
+    payload.hole_fill_state.assign(payload.spectra.size(), std::vector<float>{});
+    for (std::size_t band = 0U; band < payload.spectra.size(); ++band) {
+        if (prefix.spectral_hole_fill && spectral_hole_fill_seed != nullptr) {
             const std::vector<float>* previous = nullptr;
             std::vector<float> previous_vq;
-            if (ace_shf_prepare_src_slice(
-                    previous_hole_fill, payload.hole_fill_state,
-                    static_cast<std::uint32_t>(band),
-                    payload.spectra[band].size(), previous_vq)
-                && previous_band_for_fill(
+            std::vector<float> unused_right;
+            if (!ace_shf_prepare_source(shf_source, initial_plane, no_right,
+                    no_right, payload.hole_fill_state, no_right,
+                    static_cast<std::uint32_t>(band), 0U,
+                    geometry.blocks,
+                    payload.bands[band].allocation, prefix.conditioning_level,
+                    tf_reshape_mode(prefix.band_block_count[band], prefix.short_transform, prefix.stream_format) > 0,
+                    previous_vq, unused_right)) {
+                return false;
+            }
+            if (!previous_vq.empty() && previous_band_for_fill(
                     previous_vq, prefix.short_transform,
-                    prefix.band_block_count[band], fill_band_start)) {
+                    prefix.band_block_count[band], fill_band_start, prefix.stream_format)) {
                 previous = &previous_vq;
             }
             apply_hole_fill_vector(
                 payload.spectra[band], payload.vq_bands[band], previous,
                 true, *spectral_hole_fill_seed);
-            payload.hole_fill_state[band] = payload.spectra[band];
-            if (!store_processed_band(
-                    payload.hole_fill_state[band], prefix.short_transform,
-                    prefix.band_block_count[band], fill_band_start)) {
-                return false;
-            }
-            fill_band_start += static_cast<std::uint32_t>(
-                payload.spectra[band].size());
         }
-    } else {
-        payload.hole_fill_state = payload.spectra;
-        fill_band_start = 0U;
-        for (std::size_t band = 0U; band < payload.hole_fill_state.size();
-             ++band) {
-            if (!store_processed_band(
-                    payload.hole_fill_state[band], prefix.short_transform,
-                    prefix.band_block_count[band], fill_band_start)) {
-                return false;
-            }
-            fill_band_start += static_cast<std::uint32_t>(
-                payload.hole_fill_state[band].size());
+        if (!store_processed_band(payload.spectra[band], prefix.short_transform,
+                prefix.band_block_count[band], fill_band_start, prefix.stream_format)) {
+            return false;
         }
+        payload.hole_fill_state[band] = payload.spectra[band];
+        const float source_scale = std::sqrt(static_cast<float>(payload.spectra[band].size()));
+        for (float& value : payload.hole_fill_state[band]) {
+            value *= source_scale;
+        }
+        fill_band_start += static_cast<std::uint32_t>(payload.spectra[band].size());
     }
     payload.bits_consumed = source.position() - begin;
     payload.final_bit_offset = source.position();
@@ -1137,7 +1409,7 @@ bool consume_ace_mono_spectral_payload(
     }
     payload.finalized_lognorm_q10 = final_lognorm;
     for (std::uint32_t band = 0U;
-         band < prefix.num_coded_bands; ++band) {
+         band < prefix.effective_bands; ++band) {
         if (!ace_apply_lognorm_gain(
                 payload.spectra[band],
                 ace_unnormalize_lognorm_q10(
@@ -1148,7 +1420,7 @@ bool consume_ace_mono_spectral_payload(
     }
     payload.bits_consumed += final_refinement.bits_consumed;
     payload.final_bit_offset = final_refinement.final_bit_offset;
-    return true;
+    return build_integer_mono_payload(prefix,sample_rate,integer_initial_seed,spectral_hole_fill_seed!=nullptr,payload);
 }
 
 bool consume_ace_stereo_spectral_payload(
@@ -1157,21 +1429,20 @@ bool consume_ace_stereo_spectral_payload(
     const std::uint32_t sample_rate,
     const AceStreamPrefix& prefix,
     AceStereoSpectralPayload& payload,
-    std::uint32_t* spectral_hole_fill_seed,
-    const std::vector<std::vector<float>>* previous_hole_fill_left,
-    const std::vector<std::vector<float>>* previous_hole_fill_right,
-    [[maybe_unused]] const std::vector<std::uint32_t>* previous_stereo_coding,
-    const std::vector<std::vector<float>>* previous_work_left,
-    const std::vector<std::vector<float>>* previous_work_right) noexcept {
+    std::uint32_t* spectral_hole_fill_seed) noexcept {
+    const auto integer_initial_seed=spectral_hole_fill_seed?*spectral_hole_fill_seed:0U;
     payload = {};
     if (bytes == nullptr || size == 0U || !prefix.stereo
         || prefix.coding_mode == AceCodingMode::Off
-        || prefix.num_coded_bands == 0U
+        || prefix.effective_bands == 0U
         || prefix.num_coded_bands > prefix.effective_bands
         || prefix.effective_bands > prefix.allocation.size()
         || prefix.spectral_payload_bit_offset > size * 8U) {
         return false;
     }
+    AceWaveformGeometry geometry;
+    if (!geometry.initialize(sample_rate, prefix.stream_samples, prefix.short_transform ? 7U : 10U)
+        || geometry.format != prefix.stream_format) return false;
     payload.short_transform = prefix.short_transform;
     payload.band_block_count = prefix.band_block_count;
     AceBitReader source(bytes, size);
@@ -1180,29 +1451,37 @@ bool consume_ace_stereo_spectral_payload(
     }
     AceBandScheduleState schedule_state = ace_payload_schedule_state(
         prefix, size, source.position());
-    payload.bands.reserve(prefix.num_coded_bands);
+    payload.bands.reserve(prefix.effective_bands);
     const std::size_t begin = source.position();
-    std::int32_t persistent_beta_q15 = 0;
+    // Sony BandDequant_Process starts v61 at +32767 for each stream frame.
+    std::int32_t persistent_beta_q15 = 32767;
     std::uint32_t fill_band_start = 0U;
+    const auto initial_plane = initial_shf_plane(sample_rate, prefix.effective_bands, prefix.stream_format);
+    AceShfSourceState shf_source;
 
-    for (std::uint32_t band = 0U; band < prefix.num_coded_bands; ++band) {
+    for (std::uint32_t band = 0U; band < prefix.effective_bands; ++band) {
         payload.failed_band = band;
         payload.failed_bit_offset = source.position();
-        const std::uint32_t components = ace_stream_band_size(sample_rate, band);
-        const std::int32_t log_n = ace_log_band_size_q4(sample_rate, band);
+        const std::uint32_t components = geometry.band_size(band);
+        const std::int32_t log_n = geometry.log_band_size_q4(band);
+        // CD381/CCCE0: initial remaining depth is3+HR-format. The ratio
+        // log argument includes16*(remaining_depth-HR)-48 in addition
+        // to CAB50's format subtraction. Stereo beta uses CAB50 alone.
+        const auto vq_log_n = log_n - static_cast<int>(16U * prefix.stream_format);
         if (components == 0U || log_n < 0 || prefix.band_block_count[band] == 0U
             || schedule_state.used_bits > schedule_state.total_bits) {
             return false;
         }
-        const std::uint32_t remaining_bands = schedule_state.coded_bands
-            - schedule_state.current_band;
+        const bool coded = band < prefix.num_coded_bands;
+        const std::uint32_t remaining_bands = coded
+            ? schedule_state.coded_bands - schedule_state.current_band : 0U;
         if (schedule_state.deferred_reserve_bits
                 > schedule_state.total_bits - schedule_state.used_bits) {
             return false;
         }
         const std::uint32_t physical_remaining = schedule_state.total_bits
             - schedule_state.used_bits - schedule_state.deferred_reserve_bits;
-        const std::int64_t desired = static_cast<std::int64_t>(
+        const std::int64_t desired = !coded ? 0 : static_cast<std::int64_t>(
             prefix.allocation[band]) + ace_distribute_running_balance(
                 schedule_state.running_balance, remaining_bands);
         const std::uint32_t allocation = desired <= 0 ? 0U
@@ -1223,7 +1502,7 @@ bool consume_ace_stereo_spectral_payload(
                     prefix.lr_allocation_mode, left_bits, right_bits)
                 || !ace_vq_consume_split_vector(
                     source, left_bits, physical_remaining, components,
-                    1U, log_n, 0U,
+                    prefix.band_block_count[band], vq_log_n, prefix.stream_format,
                     prefix.high_resolution_vq, result.left_or_mid)) {
                 return false;
             }
@@ -1234,7 +1513,7 @@ bool consume_ace_stereo_spectral_payload(
                 - result.left_or_mid.bits_consumed;
             if (!ace_vq_consume_split_vector(
                     source, right_bits, remaining_after_left, components,
-                    1U, log_n, 0U,
+                    prefix.band_block_count[band], vq_log_n, prefix.stream_format,
                     prefix.high_resolution_vq, result.right_or_side)) {
                 return false;
             }
@@ -1265,7 +1544,7 @@ bool consume_ace_stereo_spectral_payload(
                 - ratio_bits;
             if (!ace_vq_consume_split_vector(
                     source, first_bits, remaining_after_ratio, components,
-                    1U, log_n, 0U,
+                    prefix.band_block_count[band], vq_log_n, prefix.stream_format,
                     prefix.high_resolution_vq, first)) {
                 return false;
             }
@@ -1290,7 +1569,7 @@ bool consume_ace_stereo_spectral_payload(
                 - first.bits_consumed;
             if (!ace_vq_consume_split_vector(
                     source, second_bits, remaining_after_first, components,
-                    1U, log_n, 0U,
+                    prefix.band_block_count[band], vq_log_n, prefix.stream_format,
                     prefix.high_resolution_vq, second)) {
                 return false;
             }
@@ -1303,24 +1582,40 @@ bool consume_ace_stereo_spectral_payload(
                 result.right_or_side, components, result.right_spectrum)) {
             return false;
         }
+        if (!build_smoothed_integer_vq(result.left_or_mid, components,
+                prefix.conditioning_level, result.left_vq_i32)
+            || !build_smoothed_integer_vq(result.right_or_side, components,
+                prefix.conditioning_level, result.right_vq_i32)) return false;
         apply_in_band_smoothing_vector(
             result.left_spectrum,
             result.left_or_mid,
-            ace_band_dequant_in_band_smoothing_groups(
-                prefix.short_transform,
-                tf_reshape_mode(
-                    prefix.band_block_count[band], prefix.short_transform)),
             prefix.conditioning_level);
         apply_in_band_smoothing_vector(
             result.right_spectrum,
             result.right_or_side,
-            ace_band_dequant_in_band_smoothing_groups(
-                prefix.short_transform,
-                tf_reshape_mode(
-                    prefix.band_block_count[band], prefix.short_transform)),
             prefix.conditioning_level);
         if (prefix.spectral_hole_fill && spectral_hole_fill_seed != nullptr) {
             const bool fill_enabled = result.coding != 3U;
+            const std::uint32_t previous_band_coding = band > 0U
+                ? prefix.stereo_coding[band - 1U] : 0U;
+            const bool handle_stereo = result.coding == 1U
+                && (previous_band_coding == 2U || previous_band_coding == 3U);
+            if (handle_stereo) {
+                // Native HandleStereoToMidSideMonoTransition walks ALL
+                // completed bands and replaces their working M/S planes.
+                // PrepareSrcBand can then span bands with different norms.
+                for (std::size_t prior = 0U; prior < payload.bands.size(); ++prior) {
+                    auto& cached = payload.bands[prior];
+                    cached.hole_fill_work_left = cached.hole_fill_left;
+                    cached.hole_fill_work_right = cached.hole_fill_right;
+                    ace_shf_stereo_to_ms_mono_transition(
+                        cached.hole_fill_work_left, cached.hole_fill_work_right,
+                        ace_unnormalize_lognorm_q10(prefix.refined_lognorm_q10[0][prior],
+                            sample_rate, static_cast<std::uint32_t>(prior)),
+                        ace_unnormalize_lognorm_q10(prefix.refined_lognorm_q10[1][prior],
+                            sample_rate, static_cast<std::uint32_t>(prior)));
+                }
+            }
             std::vector<std::vector<float>> this_history_left;
             std::vector<std::vector<float>> this_history_right;
             std::vector<std::vector<float>> this_work_left;
@@ -1335,46 +1630,28 @@ bool consume_ace_stereo_spectral_payload(
                 this_work_left.push_back(previous_band.hole_fill_work_left);
                 this_work_right.push_back(previous_band.hole_fill_work_right);
             }
-            const std::uint32_t previous_band_coding =
-                band > 0U && band - 1U < prefix.stereo_coding.size()
-                ? prefix.stereo_coding[band - 1U] : 0U;
-            const bool handle_stereo = result.coding == 1U
-                && (previous_band_coding == 2U || previous_band_coding == 3U);
-            const bool use_working = !handle_stereo
-                && (result.coding == 1U || result.coding == 3U);
             std::vector<float> prev_left_vq;
             std::vector<float> prev_right_vq;
             const std::vector<float>* prev_left = nullptr;
             const std::vector<float>* prev_right = nullptr;
-            const auto* source_left = use_working
-                ? previous_work_left : previous_hole_fill_left;
-            const auto* source_right = use_working
-                ? previous_work_right : previous_hole_fill_right;
-            const auto& this_left = use_working
-                ? this_work_left : this_history_left;
-            const auto& this_right = use_working
-                ? this_work_right : this_history_right;
-            if (ace_shf_prepare_src_slice(
-                    source_left, this_left, band, components, prev_left_vq)
-                && ace_shf_prepare_src_slice(
-                    source_right, this_right, band, components,
-                    prev_right_vq)) {
-                if (handle_stereo && band > 0U
-                    && band - 1U < prefix.refined_lognorm_q10[0].size()
-                    && band - 1U < prefix.refined_lognorm_q10[1].size()) {
-                    ace_shf_stereo_to_ms_mono_transition(
-                        prev_left_vq, prev_right_vq,
-                        prefix.refined_lognorm_q10[0][band - 1U],
-                        prefix.refined_lognorm_q10[1][band - 1U]);
-                }
+            if (!ace_shf_prepare_source(shf_source, initial_plane,
+                    this_history_left, this_history_right, this_work_left,
+                    this_work_right, band, result.coding,
+                    geometry.blocks, allocation,
+                    prefix.conditioning_level,
+                    tf_reshape_mode(prefix.band_block_count[band], prefix.short_transform, prefix.stream_format) > 0,
+                    prev_left_vq, prev_right_vq)) {
+                return false;
+            }
+            if (!prev_left_vq.empty()) {
                 if (previous_band_for_fill(
                         prev_left_vq, prefix.short_transform,
-                        prefix.band_block_count[band], fill_band_start)) {
+                        prefix.band_block_count[band], fill_band_start, prefix.stream_format)) {
                     prev_left = &prev_left_vq;
                 }
                 if (previous_band_for_fill(
                         prev_right_vq, prefix.short_transform,
-                        prefix.band_block_count[band], fill_band_start)) {
+                        prefix.band_block_count[band], fill_band_start, prefix.stream_format)) {
                     prev_right = &prev_right_vq;
                 }
             }
@@ -1396,6 +1673,15 @@ bool consume_ace_stereo_spectral_payload(
                     fill_enabled, *spectral_hole_fill_seed);
             }
         }
+        // Native ProcessOneBand reshapes each decoded partition before
+        // ProcessOneBandStereo rotates M/S and normalizes the L/R plane.
+        // That normalization must see the native Hadamard/transpose output.
+        if (!store_processed_band(result.left_spectrum, prefix.short_transform,
+                prefix.band_block_count[band], fill_band_start, prefix.stream_format)
+            || !store_processed_band(result.right_spectrum, prefix.short_transform,
+                prefix.band_block_count[band], fill_band_start, prefix.stream_format)) {
+            return false;
+        }
         if ((result.coding == 1U || result.coding == 3U)
             && !ace_stereo_mid_side_revert(
                 result.left_spectrum, result.right_spectrum,
@@ -1405,13 +1691,12 @@ bool consume_ace_stereo_spectral_payload(
         }
         result.hole_fill_left = result.left_spectrum;
         result.hole_fill_right = result.right_spectrum;
-        if (!store_processed_band(
-                result.hole_fill_left, prefix.short_transform,
-                prefix.band_block_count[band], fill_band_start)
-            || !store_processed_band(
-                result.hole_fill_right, prefix.short_transform,
-                prefix.band_block_count[band], fill_band_start)) {
-            return false;
+        const float source_scale = std::sqrt(static_cast<float>(components));
+        for (float& value : result.hole_fill_left) {
+            value *= source_scale;
+        }
+        for (float& value : result.hole_fill_right) {
+            value *= source_scale;
         }
         result.hole_fill_work_left = result.hole_fill_left;
         result.hole_fill_work_right = result.hole_fill_right;
@@ -1420,8 +1705,10 @@ bool consume_ace_stereo_spectral_payload(
             && band < prefix.refined_lognorm_q10[1].size()) {
             ace_shf_lr_to_mid_side(
                 result.hole_fill_work_left, result.hole_fill_work_right,
-                prefix.refined_lognorm_q10[0][band],
-                prefix.refined_lognorm_q10[1][band], true);
+                ace_unnormalize_lognorm_q10(prefix.refined_lognorm_q10[0][band],
+                    sample_rate, band),
+                ace_unnormalize_lognorm_q10(prefix.refined_lognorm_q10[1][band],
+                    sample_rate, band), true);
         } else {
             ace_shf_lr_to_mid_side(
                 result.hole_fill_work_left, result.hole_fill_work_right,
@@ -1467,7 +1754,7 @@ bool consume_ace_stereo_spectral_payload(
     }
     payload.finalized_lognorm_q10 = final_lognorm;
     for (std::uint32_t band = 0U;
-         band < prefix.num_coded_bands; ++band) {
+         band < prefix.effective_bands; ++band) {
         if (!ace_apply_lognorm_gain(
                 payload.bands[band].left_spectrum,
                 ace_unnormalize_lognorm_q10(
@@ -1481,7 +1768,7 @@ bool consume_ace_stereo_spectral_payload(
     }
     payload.bits_consumed += final_refinement.bits_consumed;
     payload.final_bit_offset = final_refinement.final_bit_offset;
-    return true;
+    return build_integer_stereo_payload(prefix,sample_rate,integer_initial_seed,spectral_hole_fill_seed!=nullptr,payload);
 }
 
 bool ace_lr_stereo_bit_allocations(
@@ -1641,7 +1928,7 @@ void advance_seed_for_empty_vq_leaves(
     std::uint32_t& seed,
     const AceVqPayloadResult& payload) noexcept {
     for (const AceVqLeaf& leaf : payload.leaves) {
-        if (leaf.pulses != 0U) {
+        if (leaf.pulses != 0U || !leaf.hole_fill_enabled) {
             continue;
         }
         for (std::uint32_t index = 0U; index < leaf.components; ++index) {

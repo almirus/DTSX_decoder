@@ -132,6 +132,16 @@ ChannelLayout dolby_ordered_layout(const ChannelLayout& layout) {
             result.channels.push_back(name);
         }
     }
+    if (!layout.native_speakers.empty()) {
+        if (layout.native_speakers.size() != layout.channels.size()) {
+            throw std::invalid_argument("physical speaker slots differ from channel count");
+        }
+        result.native_speakers.clear();
+        for (const auto& name : result.channels) {
+            const auto found = std::find(layout.channels.begin(), layout.channels.end(), name);
+            result.native_speakers.push_back(layout.native_speakers[static_cast<std::size_t>(found - layout.channels.begin())]);
+        }
+    }
     return result;
 }
 

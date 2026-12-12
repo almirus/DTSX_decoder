@@ -4,6 +4,7 @@
 #include "audio/layout.hpp"
 #include "render/gain_interpolator.hpp"
 #include "render/layout_panner.hpp"
+#include "io/p2_object_presentation.hpp"
 
 #include <array>
 #include <cstdint>
@@ -24,8 +25,23 @@ public:
         std::vector<std::vector<std::int32_t>>& output);
     [[nodiscard]] bool remove_embedded_object_fold_down(
         DecodedObjectAudioFrame& frame);
+    [[nodiscard]] bool render_matrix(
+        const DecodedObjectAudioFrame& frame,
+        const std::vector<std::uint32_t>& speakers,
+        std::vector<std::vector<std::int32_t>>& output);
 
 private:
+    [[nodiscard]] bool render_objects(const DecodedObjectAudioFrame& frame,
+        std::vector<std::vector<std::int32_t>>& output,
+        const std::vector<std::uint32_t>* matrix_speakers);
+    [[nodiscard]] bool render_bound_objects(const DecodedObjectAudioFrame& frame,
+        const std::vector<std::uint32_t>& speakers,
+        std::vector<std::vector<std::int32_t>>& pcm, bool reverse, bool matrix_only = false);
+
+    std::array<dtsx::io::P2ObjectRenderer, 6> native_renderers_;
+    std::array<dtsx::io::P2ObjectPresentationState, 6> native_states_;
+    std::vector<std::vector<std::int32_t>> native_waveform_scratch_;
+
     using GainKey =
         std::tuple<std::uint32_t,
                    std::uint32_t,

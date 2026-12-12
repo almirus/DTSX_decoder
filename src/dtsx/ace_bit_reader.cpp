@@ -122,7 +122,11 @@ bool read_ace_uniform(
         return true;
     }
     const std::uint32_t width = ace_num_bits(alphabet - 1U);
-    const std::uint32_t gap = (std::uint32_t{1U} << width) - alphabet;
+    // A pyramid alphabet can need all 32 bits. The 32-bit shift was
+    // undefined at that width (MSVC shifts by zero), moving the cutoff
+    // and decoded codeword by one. Native UintDecode uses 2^32 here.
+    const std::uint32_t gap = static_cast<std::uint32_t>(
+        (std::uint64_t{1U} << width) - alphabet);
     if (!source.read(width - 1U, value)) {
         return false;
     }

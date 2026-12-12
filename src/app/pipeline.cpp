@@ -6,6 +6,7 @@
 #include "../app/object_frame_decoder.hpp"
 #include "../app/progress.hpp"
 #include "../io/ffmpeg.hpp"
+#include "../io/damf_writer.hpp"
 #include "../io/wav_writer.hpp"
 #include "../bitstream/dtsx_word_buffer.hpp"
 #include "../dtsx/exss_header.hpp"
@@ -204,11 +205,6 @@ bool supported_input_extension(const std::filesystem::path& path) {
         || extension == L".dtshd";
 }
 
-bool is_elementary_dts(const std::filesystem::path& path) {
-    const std::wstring extension = lower_extension(path);
-    return extension == L".dts" || extension == L".dtshd";
-}
-
 enum class DtsTrackRank : unsigned {
     None = 0U,
     Dts = 1U,
@@ -318,7 +314,9 @@ void write_metadata_chunks_json(
     std::ostream& output,
     const char* field_name,
     const std::vector<dtsx::MetadataChunkLocation>& chunks,
-    const dtsx::bitstream::WordBuffer& fallback_words) {
+    const dtsx::bitstream::WordBuffer& fallback_words,
+    dtsx::AudioPresentationBindingCache& bindings) {
+    bindings.prepare(chunks);
     output << ",\"" << field_name << "\":[";
     for (std::size_t index = 0; index < chunks.size(); ++index) {
         if (index != 0U) {
@@ -333,6 +331,9 @@ void write_metadata_chunks_json(
                << (chunk.envelope.crc_valid ? "true" : "false")
                << ",\"chunkIds\":[";
         const auto& elements = chunk.envelope.elements;
+        std::vector<dtsx::AudioPresentationMetadata> local_preceding;
+        auto* preceding_presentations = bindings.preceding(chunk.parent_stream);
+        if (preceding_presentations == nullptr) preceding_presentations = &local_preceding;
         for (std::size_t element_index = 0;
              element_index < elements.size();
              ++element_index) {
@@ -348,6 +349,7 @@ void write_metadata_chunks_json(
             if (chunk.envelope.crc_valid
                 && element.chunk_id == 241U
                 && element.primary) {
+                auto* retained_slot = bindings.next(chunk.parent_stream);
                 const std::uint32_t element_byte_offset =
                     chunk.byte_offset
                     + chunk.element_prefix_bytes
@@ -359,6 +361,8 @@ void write_metadata_chunks_json(
                     : fallback_words.cursor();
                 presentation_source.fast_forward(
                     static_cast<std::int32_t>(8U * element_byte_offset));
+                const auto interaction_tail_boundary = presentation_source.remaining_bits()
+                    - (std::min)(presentation_source.remaining_bits(), 8U * element.payload_size);
                 dtsx::PreliminaryMetadataHeader preliminary;
                 preliminary.chunk_id = element.chunk_id;
                 preliminary.raw_flags = element.flags;
@@ -369,11 +373,15 @@ void write_metadata_chunks_json(
                 preliminary.association_type = element.association_type;
                 preliminary.association_index = element.association_index;
                 dtsx::AudioPresentationMetadata presentation;
+                const dtsx::ObjectMetadataIdContext id_context{0U, chunk.parent_stream};
                 if (dtsx::unpack_audio_presentation_metadata(
                         presentation_source,
                         preliminary,
                         preliminary.short_form,
-                        presentation)) {
+                        presentation,
+                        chunk.parent_stream < 4U ? &id_context : nullptr,
+                        preceding_presentations,
+                        retained_slot != nullptr && retained_slot->has_value() ? &retained_slot->value() : nullptr)) {
                     std::vector<bool> waveform_decoder_available(
                         presentation.objects.size(), false);
                     for (std::size_t object_index = 0U;
@@ -387,8 +395,18 @@ void write_metadata_chunks_json(
                         dtsx::unpack_audio_presentation_object_bodies(
                             presentation_source,
                             presentation,
-                            &waveform_decoder_available);
-                    output << ",\"presentationIndex\":"
+                            &waveform_decoder_available, interaction_tail_boundary);
+                    if (bodies_parsed) {
+                        preceding_presentations->push_back(presentation);
+                        if (retained_slot != nullptr) *retained_slot = presentation;
+                    }
+                    output << ",\"cachedConfiguration\":"
+                           << (presentation.cached_configuration_used ? "true" : "false")
+                           << ",\"shortFormSelector\":" << static_cast<unsigned>(presentation.short_form_selector)
+                           << ",\"shortFormCount\":" << static_cast<unsigned>(presentation.short_form_count)
+                           << ",\"lndOnly\":"
+                           << (presentation.lnd.present ? "true" : "false")
+                           << ",\"presentationIndex\":"
                            << static_cast<unsigned>(
                                   presentation.presentation_index)
                            << ",\"objectCount\":"
@@ -3027,13 +3045,13 @@ void run_internal_probe(
         print_probe_field(
             "Object IDs",
             object_ids_available == 0U
-                ? "not signalled"
+                ? "not available"
                 : object_ids_available == probe_objects.size()
-                    ? "signalled"
+                    ? "available"
                     : std::to_string(object_ids_available)
                         + "/"
                         + std::to_string(probe_objects.size())
-                        + " signalled");
+                        + " available");
         if (ignored_unmapped_objects != 0U) {
             print_probe_field(
                 "Ignored/unmapped max per frame",
@@ -3269,6 +3287,7 @@ void dump_metadata(const Options& options, const std::filesystem::path& path) {
     std::vector<dtsx::XllFrameDecoder> detailed_xll_decoders;
     std::vector<std::vector<dtsx::XllChannelSetHeader>>
         detailed_previous_xll_headers;
+    dtsx::AudioPresentationBindingCache metadata_bindings;
     ObjectFrameDecoder coordinate_decoder;
     DcaBedDecoder coordinate_bed_decoder;
     while (reader.read(frame)) {
@@ -3296,11 +3315,13 @@ void dump_metadata(const Options& options, const std::filesystem::path& path) {
                     metadata_frame_duration =
                         header.frame_duration;
                 }
-                const std::vector<dtsx::MetadataChunkLocation> chunks =
+                std::vector<dtsx::MetadataChunkLocation> chunks =
                     dtsx::scan_metadata_chunks(
                         words.cursor(),
                         static_cast<std::uint32_t>(frame.bytes.size()),
                         static_cast<std::uint8_t>(header.asset_count));
+                for (auto& chunk : chunks) chunk.parent_stream = header.stream_index;
+                metadata_bindings.prepare(chunks);
                 output << ",\"exss\":{\"streamIndex\":"
                        << static_cast<unsigned>(header.stream_index)
                        << ",\"headerSize\":" << header.header_size
@@ -3837,6 +3858,9 @@ void dump_metadata(const Options& options, const std::filesystem::path& path) {
                                    ? "true" : "false")
                            << ",\"chunkIds\":[";
                     const auto& elements = chunks[index].envelope.elements;
+                    std::vector<dtsx::AudioPresentationMetadata> local_preceding;
+                    auto* preceding_presentations = metadata_bindings.preceding(chunks[index].parent_stream);
+                    if (preceding_presentations == nullptr) preceding_presentations = &local_preceding;
                     for (std::size_t element_index = 0;
                          element_index < elements.size();
                          ++element_index) {
@@ -3854,6 +3878,7 @@ void dump_metadata(const Options& options, const std::filesystem::path& path) {
                         if (chunks[index].envelope.crc_valid
                             && element.chunk_id == 241U
                             && element.primary) {
+                            auto* retained_slot = metadata_bindings.next(chunks[index].parent_stream);
                             const std::uint32_t element_byte_offset =
                                 chunks[index].byte_offset + 5U
                                 + static_cast<std::uint32_t>(
@@ -3864,6 +3889,8 @@ void dump_metadata(const Options& options, const std::filesystem::path& path) {
                             presentation_source.fast_forward(
                                 static_cast<std::int32_t>(
                                     8U * element_byte_offset));
+                            const auto interaction_tail_boundary = presentation_source.remaining_bits()
+                                - (std::min)(presentation_source.remaining_bits(), 8U * element.payload_size);
                             dtsx::PreliminaryMetadataHeader preliminary;
                             preliminary.chunk_id = element.chunk_id;
                             preliminary.raw_flags = element.flags;
@@ -3877,11 +3904,15 @@ void dump_metadata(const Options& options, const std::filesystem::path& path) {
                             preliminary.association_index =
                                 element.association_index;
                             dtsx::AudioPresentationMetadata presentation;
+                            const dtsx::ObjectMetadataIdContext id_context{0U, chunks[index].parent_stream};
                                 if (dtsx::unpack_audio_presentation_metadata(
                                     presentation_source,
                                     preliminary,
                                     preliminary.short_form,
-                                    presentation)) {
+                                    presentation,
+                                    chunks[index].parent_stream < 4U ? &id_context : nullptr,
+                                    preceding_presentations,
+                                    retained_slot != nullptr && retained_slot->has_value() ? &retained_slot->value() : nullptr)) {
                                 std::vector<bool>
                                     waveform_decoder_available(
                                         presentation.objects.size(),
@@ -3899,8 +3930,18 @@ void dump_metadata(const Options& options, const std::filesystem::path& path) {
                                     dtsx::unpack_audio_presentation_object_bodies(
                                         presentation_source,
                                         presentation,
-                                        &waveform_decoder_available);
-                                output << ",\"presentationIndex\":"
+                                        &waveform_decoder_available, interaction_tail_boundary);
+                                if (bodies_parsed) {
+                                    preceding_presentations->push_back(presentation);
+                                    if (retained_slot != nullptr) *retained_slot = presentation;
+                                }
+                                output << ",\"cachedConfiguration\":"
+                                       << (presentation.cached_configuration_used ? "true" : "false")
+                                       << ",\"shortFormSelector\":" << static_cast<unsigned>(presentation.short_form_selector)
+                                       << ",\"shortFormCount\":" << static_cast<unsigned>(presentation.short_form_count)
+                                       << ",\"lndOnly\":"
+                                       << (presentation.lnd.present ? "true" : "false")
+                                       << ",\"presentationIndex\":"
                                        << static_cast<unsigned>(
                                               presentation.presentation_index)
                                        << ",\"presentationCount\":"
@@ -4178,12 +4219,14 @@ void dump_metadata(const Options& options, const std::filesystem::path& path) {
                     1U);
             for (dtsx::MetadataChunkLocation& chunk : core_chunks) {
                 chunk.source_words = core_words;
+                chunk.parent_stream = 4U;
             }
             write_metadata_chunks_json(
                 output,
                 "coreMetadataChunks",
                 core_chunks,
-                *core_words);
+                *core_words,
+                metadata_bindings);
         }
         output << "}\n";
     }
@@ -4829,6 +4872,11 @@ std::uint64_t render_object_stream(
         size_error ? -1 : 0);
     std::unique_ptr<WavWriter> writer;
     std::unique_ptr<MonoTrackWriter> mono_writer;
+    std::unique_ptr<DamfWriter> damf;
+    if (options.output_format == OutputFormat::Damf) {
+        damf = std::make_unique<DamfWriter>(output_path, options.overwrite,
+            options.damf_render_matrix);
+    }
     const bool parallel_decode = options.threads != 1U;
     const std::unique_ptr<BooleanTaskWorker> bed_worker =
         parallel_decode
@@ -4862,6 +4910,9 @@ std::uint64_t render_object_stream(
         };
     dtsx::ElementaryFrame elementary;
     while (reader.read(elementary)) {
+        if (damf && elementary.packing == dtsx::StreamPacking::DtsUhd) {
+            throw std::runtime_error("DTS:X input changed to DTS-UHD/P2 during DAMF export");
+        }
         elementary_bytes += elementary.bytes.size();
         if (options.duration_seconds == 0U) {
             progress.update(
@@ -4934,6 +4985,15 @@ std::uint64_t render_object_stream(
         }
         imax_stream_active =
             imax_stream_active || decoded.imax_enhanced;
+        if (damf && decoded_bed_available && decoded.bed_channels.empty()) {
+            std::vector<std::vector<std::int32_t>> ordered;
+            if (!bed_channels_in_activity_order(decoded_bed.channels,
+                    decoded_bed.channel_speaker_masks,
+                    decoded_bed.speaker_activity_mask, ordered)) {
+                throw std::runtime_error("cannot resolve native DTS bed order for DAMF");
+            }
+            decoded_bed.channels = std::move(ordered);
+        }
         std::vector<std::vector<std::int32_t>> upmix_dca_bed;
         std::uint32_t upmix_dca_activity_mask = 0U;
         const bool upmix_dca_ready =
@@ -5000,6 +5060,31 @@ std::uint64_t render_object_stream(
             throw std::runtime_error(
                 "native DTS:X XLL sample rate differs from requested output "
                 "sample rate");
+        }
+        if (damf) {
+            if (decode_result == ObjectFrameDecodeResult::Malformed
+                || decoded.raw_metadata_crc_failures || decoded.core_metadata_crc_failures
+                || decoded.metadata_body_parse_failures || decoded.raw_metadata_envelope_parse_failures
+                || decoded.unmapped_objects_missing_waveform || decoded.unmapped_objects_channel_out_of_range) {
+                throw std::runtime_error("cannot recover the complete DTS:X scene for DAMF");
+            }
+            if (!renderer && !decoded.objects.empty()) {
+                renderer = std::make_unique<ObjectAudioRenderer>(layout, options.verbose);
+            }
+            if (renderer && !renderer->remove_embedded_object_fold_down(decoded)) {
+                throw std::runtime_error("cannot recover the independent DTS:X bed for DAMF");
+            }
+            frame_limit = duration_frame_limit(options, decoded.sample_rate);
+            const auto samples = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                decoded.samples_per_channel, frame_limit - damf->frames_written()));
+            damf->write(decoded, samples);
+            if (options.duration_seconds != 0U) {
+                progress.update("decode", decode_percent(damf->frames_written(), frame_limit));
+            }
+            if (damf->frames_written() == frame_limit) {
+                break;
+            }
+            continue;
         }
         if (writer == nullptr) {
             if (rendered_sample_rate != nullptr) {
@@ -5202,6 +5287,11 @@ std::uint64_t render_object_stream(
             break;
         }
     }
+    if (damf) {
+        damf->close();
+        progress.done("decode");
+        return damf->frames_written();
+    }
     if (writer == nullptr) {
         throw std::runtime_error(
             "internal decoder produced no PCM frames");
@@ -5251,8 +5341,16 @@ void write_object_bed_descriptor(
 
 } // namespace
 
+// Declared in pipeline.hpp so the entry point can require FFmpeg only for the
+// container paths that actually invoke it.
+bool is_elementary_dts(const std::filesystem::path& path) {
+    const std::wstring extension = lower_extension(path);
+    return extension == L".dts" || extension == L".dtshd";
+}
+
 int run_pipeline(const Options& requested_options) {
     Options options = requested_options;
+    const bool damf = options.output_format == OutputFormat::Damf;
     if (!std::filesystem::exists(options.input)) {
         throw std::runtime_error("input file does not exist");
     }
@@ -5285,6 +5383,12 @@ int run_pipeline(const Options& requested_options) {
     if (!supported_input_extension(options.input)) {
         throw std::runtime_error(
             "input extension must be .mkv, .mka, .mp4, .m2ts, .dts or .dtshd");
+    }
+    if (damf && !options.probe
+        && (!options.layout.empty() || options.mono_tracks || options.objects_output_directory_explicit
+            || options.objects_output_bed || options.upmix || options.imax_dsp
+            || options.render_mode != RenderMode::Objects)) {
+        throw std::runtime_error("DAMF exports the native scene; remove layout, speaker processing and separate stem options");
     }
     if (!is_elementary_dts(options.input)
         && !options.audio_track_explicit) {
@@ -5339,7 +5443,11 @@ int run_pipeline(const Options& requested_options) {
         && inspect_lbr_stream(options);
     if (selected_rank != DtsTrackRank::DtsX
         && !core_hra_dtsx
-        && !dts_lbr) {
+        && !dts_lbr && !(damf && (selected_rank == DtsTrackRank::DtsHdMa
+            || selected_rank == DtsTrackRank::DtsHdHra))) {
+        if (damf) {
+            throw std::runtime_error("DAMF requires a DTS:X or DTS-HD extension stream");
+        }
         if (!options.upmix
             || selected_rank == DtsTrackRank::None) {
             print_ffmpeg_decode_redirect(options);
@@ -5362,6 +5470,33 @@ int run_pipeline(const Options& requested_options) {
 
     Options decode_options = options;
     ScopedTemporaryFile elementary_file;
+    if (damf) {
+        auto output = options.output;
+        if (!options.output_explicit) {
+            output = options.input;
+            output.replace_extension(L".atmos");
+        }
+        if (lower_extension(output) != L".atmos") {
+            throw std::runtime_error("DAMF output path must end in .atmos");
+        }
+        if (!is_elementary_dts(options.input)) {
+            elementary_file.set(temporary_elementary_path());
+            demux_container(options, elementary_file.path());
+            decode_options.input = elementary_file.path();
+        }
+        if (options.metadata_output_explicit) {
+            dump_metadata(decode_options, options.metadata_output);
+        }
+        std::cerr << "Output: " << output.string() << '\n';
+        if (dts_uhd) {
+            decode_p2_stream(decode_options, output);
+            return 0;
+        }
+        const auto frames = render_object_stream(decode_options, *find_layout("7.1.4"),
+            sample_rate, output, options.render_mode);
+        std::cerr << "Frames: " << frames << '\n';
+        return 0;
+    }
     const bool distributed_capacity_scan =
         !layout || options.objects_output_directory_explicit;
     ChannelCapacity capacity;

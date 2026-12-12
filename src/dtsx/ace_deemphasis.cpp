@@ -40,7 +40,7 @@ void ace_finalize_pcm_q28(
     const unsigned shift = deemphasis_applied ? 2U : 3U;
     for (std::int32_t& sample : samples) {
         const std::int64_t value = sample;
-        const std::int64_t shifted = value << shift;
+        const std::int64_t shifted = value * (std::int64_t{1} << shift);
         if (shifted > static_cast<std::int64_t>(INT32_MAX)) {
             sample = INT32_MAX;
         } else if (shifted < static_cast<std::int64_t>(INT32_MIN)) {

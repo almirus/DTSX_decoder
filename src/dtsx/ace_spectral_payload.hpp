@@ -15,17 +15,27 @@ namespace dtsx {
 struct AceSpectralPayload final {
     bool short_transform = false;
     std::array<std::uint32_t, 22> band_block_count{};
+    // Full effective bandwidth, including zero-bit bands above coded count.
     std::vector<AceBandScheduleEntry> bands;
     std::vector<AceVqPayloadResult> vq_bands;
+    // TF-reshaped spectra with final gain; use ace_pack_spectral_frame.
     std::vector<std::vector<float>> spectra;
+    // Windows integer VQ after in-band smoothing, before SHF/TF/gain.
+    std::vector<std::vector<std::int32_t>> smoothed_vq_i32;
+    // Independently reconstructed Windows planes, before and after scalar gain.
+    std::vector<std::vector<std::int32_t>> tf_spectra_i32;
+    std::vector<std::vector<std::int32_t>> filled_vq_i32;
+    std::vector<std::vector<std::int32_t>> spectra_i32;
+    std::uint32_t integer_final_seed = 0U;
     std::size_t bits_consumed = 0U;
     std::size_t final_bit_offset = 0U;
-    // Post-VQ / FillPartition, pre-UnNormalize band vectors in VQ order.
-    // Native StoreCurrentBand keeps the TF-reshaped plane; the inverse
-    // Buffer reshape of that plane is this layout, so the next AU can feed
-    // FillPartition without a second TF pass.
+    // Frame-local StoreCurrentBand TF plane scaled by sqrt(BandSize), before
+    // UnNormalize. This scale is not part of the synthesis spectrum. Later bands
+    // of this AU inverse-reshape source slices; Init clears it on each AU.
     std::vector<std::vector<float>> hole_fill_state;
     AceScalarMatrix finalized_lognorm_q10{};
+    // Exact linear norms returned by Windows UnNormalize (D6180, Q10).
+    AceScalarMatrix linear_norm_q10{};
     std::uint32_t failed_band = std::numeric_limits<std::uint32_t>::max();
     std::size_t failed_bit_offset = 0U;
 };
@@ -37,11 +47,20 @@ struct AceStereoSpectralBand final {
     AceBandRatio mid_side_ratio{};
     AceVqPayloadResult left_or_mid{};
     AceVqPayloadResult right_or_side{};
-    // Native output of ProcessOneBandStereo.  For coding 1/3 these are
-    // post-StereoDecMidSideRevert L/R spectra; for coding 2 they are direct
-    // L/R spectra.  They are still before scalar unnormalization and MDCT.
+    // Integer VQ planes after smoothing; still before SHF/TF/M-S/gain.
+    std::vector<std::int32_t> left_vq_i32;
+    std::vector<std::int32_t> right_vq_i32;
+    std::vector<std::int32_t> left_tf_i32, right_tf_i32;
+    std::vector<std::int32_t> left_filled_i32, right_filled_i32;
+    std::vector<std::int32_t> left_spectrum_i32, right_spectrum_i32;
+    // Native TF plane: coding 1/3 rotates and normalizes AFTER TF reshape;
+    // coding 2 is direct TF-reshaped L/R. Final scalar gain is applied before
+    // returning this payload. Pack these with ace_pack_spectral_frame;
+    // applying the with_blocks reshape again would transform them twice.
     std::vector<float> left_spectrum;
     std::vector<float> right_spectrum;
+    // Post-TF / post-M/S source plane scaled by sqrt(BandSize), before final
+    // scalar gain. Synthesis uses the separate unscaled spectra above.
     std::vector<float> hole_fill_left;
     std::vector<float> hole_fill_right;
     // StoreCurrentBand working buffers a1[2]/a1[3]: M/S after L2, collapsed
@@ -53,15 +72,32 @@ struct AceStereoSpectralBand final {
 struct AceStereoSpectralPayload final {
     bool short_transform = false;
     std::array<std::uint32_t, 22> band_block_count{};
+    // Native Process visits every effective band; coded count only gates bits.
     std::vector<AceStereoSpectralBand> bands;
+    std::uint32_t integer_final_seed = 0U;
     std::size_t bits_consumed = 0U;
     std::size_t final_bit_offset = 0U;
     AceScalarMatrix finalized_lognorm_q10{};
+    AceScalarMatrix linear_norm_q10{};
     // Diagnostic only: retained on parse failure so regression can identify
     // the native band whose budget/control remains unported.
     std::uint32_t failed_band = std::numeric_limits<std::uint32_t>::max();
     std::size_t failed_bit_offset = 0U;
 };
+
+// Integer counterpart for the Windows scalar/THF/MDCT path. Bands have already
+// undergone TF reshape; absent bandwidth bins are zero, with no float conversion.
+[[nodiscard]] bool ace_pack_spectral_frame_i32(
+    std::uint32_t sample_rate,
+    const std::vector<std::vector<std::int32_t>>& bands,
+    std::vector<std::int32_t>& coefficients) noexcept;
+
+// Format-aware coefficient boundary: returns the native stream plane length,
+// not a truncated format0 plane. This does not select the MDCT workspace size.
+[[nodiscard]] bool ace_pack_spectral_frame_i32(
+    const struct AceWaveformGeometry& geometry,
+    const std::vector<std::vector<std::int32_t>>& bands,
+    std::vector<std::int32_t>& coefficients) noexcept;
 
 // Packs the dequantized ACE band vectors into the native 1024-bin MDCT input
 // order.  This is the first synthesis boundary: it deliberately performs no
@@ -116,24 +152,18 @@ struct AceStereoSpectralPayload final {
     std::uint32_t sample_rate,
     const AceStreamPrefix& prefix,
     AceSpectralPayload& payload,
-    std::uint32_t* spectral_hole_fill_seed = nullptr,
-    const std::vector<std::vector<float>>* previous_hole_fill = nullptr) noexcept;
+    std::uint32_t* spectral_hole_fill_seed = nullptr) noexcept;
 
-// Native counterpart: stereo cases 1/2/3 in DTSAceBandDequant_Process,
-// through ProcessOneBandStereo / two ProcessOneBand calls. The result is
-// coefficient payload before scalar dequant, M/S rotation and synthesis.
+// Native stereo cases 1/2/3 through ProcessOneBandStereo / two mono calls.
+// Returns the TF plane after M/S rotation and final scalar gain, ready for
+// flat packing, THF and MDCT. Hole-fill histories remain before scalar gain.
 [[nodiscard]] bool consume_ace_stereo_spectral_payload(
     const std::uint8_t* bytes,
     std::size_t size,
     std::uint32_t sample_rate,
     const AceStreamPrefix& prefix,
     AceStereoSpectralPayload& payload,
-    std::uint32_t* spectral_hole_fill_seed = nullptr,
-    const std::vector<std::vector<float>>* previous_hole_fill_left = nullptr,
-    const std::vector<std::vector<float>>* previous_hole_fill_right = nullptr,
-    const std::vector<std::uint32_t>* previous_stereo_coding = nullptr,
-    const std::vector<std::vector<float>>* previous_work_left = nullptr,
-    const std::vector<std::vector<float>>* previous_work_right = nullptr) noexcept;
+    std::uint32_t* spectral_hole_fill_seed = nullptr) noexcept;
 
 // Sony StoreCurrentBand / HandleStereo M/S: mid/side = gL*L ± gR*R, L2 to
 // sqrt(N). collapse==true keeps the louder of the two (coding 1).
@@ -152,13 +182,33 @@ void ace_shf_stereo_to_ms_mono_transition(
     std::int32_t right_lognorm_q10) noexcept;
 
 // Sony PrepareSrcBand: BandSize samples from clamp(BandStart-BandSize) in the
-// concatenated TF history (this AU overwrites bands 0..band-1).
+// frame-local TF planes (completed bands override the zero initial plane).
 [[nodiscard]] bool ace_shf_prepare_src_slice(
-    const std::vector<std::vector<float>>* previous,
+    const std::vector<std::vector<float>>* initial_plane,
     const std::vector<std::vector<float>>& this_au,
     std::uint32_t band,
     std::size_t count,
     std::vector<float>& out) noexcept;
+
+// PrepareSrcBand fields +80/+88/+92: selection and empty temporal columns
+// persist between bands of one AU, and Init resets them on the next AU.
+struct AceShfSourceState final {
+    bool mask_active = false;
+    bool previous_dense = true;
+    std::uint32_t source_band = 0U;
+    std::array<bool, 8> empty_columns{};
+};
+
+[[nodiscard]] bool ace_shf_prepare_source(
+    AceShfSourceState& state,
+    const std::vector<std::vector<float>>& initial_plane,
+    const std::vector<std::vector<float>>& left,
+    const std::vector<std::vector<float>>& right,
+    const std::vector<std::vector<float>>& work_left,
+    const std::vector<std::vector<float>>& work_right,
+    std::uint32_t band, std::uint32_t coding, std::uint32_t transform_size,
+    std::uint32_t allocation, std::uint32_t conditioning, bool positive_tf_mode,
+    std::vector<float>& source_left, std::vector<float>& source_right) noexcept;
 
 [[nodiscard]] bool ace_lr_stereo_bit_allocations(
     std::uint32_t allocation_select,

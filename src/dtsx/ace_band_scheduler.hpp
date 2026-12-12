@@ -41,6 +41,9 @@ struct AceBandScheduleState final {
     std::int32_t running_balance = 0;
     std::uint32_t reserve_bits = 0U;
     bool reserve_enabled = false;
+    // Native Process walks all effective bands, including zero-bit tails.
+    // Zero retains the coded-only limit for standalone scheduling callers.
+    std::uint32_t band_count = 0U;
 };
 
 // Native counterpart: DTSAceBandDequant_DistributeRunningBalance().

@@ -145,10 +145,14 @@ Options parse_options(int argc, wchar_t** argv) {
                 options.output_format = OutputFormat::Wav;
             } else if (format == "w64") {
                 options.output_format = OutputFormat::Wave64;
+            } else if (format == "damf") {
+                options.output_format = OutputFormat::Damf;
             } else {
                 throw std::runtime_error(
-                    "--output-format must be wav or w64");
+                    "--output-format must be wav, w64 or damf");
             }
+        } else if (arg == L"--damf-render-matrix") {
+            options.damf_render_matrix = true;
         } else if (arg == L"--mono-tracks") {
             options.mono_tracks = true;
         } else if (arg == L"--dolby-output") {
@@ -206,12 +210,20 @@ Options parse_options(int argc, wchar_t** argv) {
                 "--p2-decoder");
             if (mode == "dll") {
                 options.p2_internal = false;
+                options.p2_without_oracle = false;
             } else if (mode == "internal") {
                 options.p2_internal = true;
+                options.p2_without_oracle = false;
+            } else if (mode == "internal-only") {
+                options.p2_internal = true;
+                options.p2_without_oracle = true;
             } else {
                 throw std::runtime_error(
-                    "--p2-decoder must be dll or internal");
+                    "--p2-decoder must be dll, internal or internal-only");
             }
+        } else if (arg == L"--p2-oracle-dll") {
+            options.p2_oracle_dll = require_value(
+                argc, argv, i, "--p2-oracle-dll");
         } else if (arg == L"--imax-small") {
             options.imax_small_speakers = narrow_ascii(
                 require_value(argc, argv, i, "--imax-small"),
@@ -227,6 +239,9 @@ Options parse_options(int argc, wchar_t** argv) {
 
     if (!options.help && !options.version && options.input.empty()) {
         throw std::runtime_error("--input is required");
+    }
+    if (options.damf_render_matrix && options.output_format != OutputFormat::Damf) {
+        throw std::runtime_error("--damf-render-matrix requires --output-format damf");
     }
     if (options.upmix) {
         if (options.layout.empty()) {
@@ -269,8 +284,9 @@ void print_help() {
         << "  dtsx-decode -i INPUT [options]\n\n"
         << "Options:\n"
         << "  -i, --input PATH       Input .mkv, .mka, .mp4, .m2ts, .dts or .dtshd\n"
-        << "  -o, --output PATH      Output PCM24 file\n"
-        << "      --output-format FORMAT  wav or w64; default wav\n"
+        << "  -o, --output PATH      Output file (.atmos manifest for DAMF)\n"
+        << "      --output-format FORMAT  wav, w64 or damf; default wav\n"
+        << "      --damf-render-matrix    Bake DTS:X matrix objects into DAMF speaker tracks\n"
         << "      --mono-tracks      Write named mono WAVs to an INPUT_STEM folder\n"
         << "      --dolby-output     Dolby order for 7.1.x; omit WAVEFORMATEXTENSIBLE\n"
         << "      --metadata-output PATH  Write parsed DTS:X metadata JSONL\n"
@@ -283,7 +299,8 @@ void print_help() {
         << "      --duration TIME    Decode only this duration: 10s, 10m, 1h2m5s\n"
         << "      --render MODE      objects, objects-only or bed; default objects\n"
         << "      --upmix            PARMA guided/blind upmix to 5.1.4/7.1.4\n"
-        << "      --p2-decoder MODE  P2 PCM backend: dll or internal (diagnostic)\n"
+        << "      --p2-decoder MODE  default internal-only (no DLL); internal (DLL comparison/fallback); dll\n"
+        << "      --p2-oracle-dll P  External DTSXDecoder.dll for --p2-decoder dll/internal\n"
         << "      --imax-dsp         Recovered AVRx0 70 Hz LFE/bass profile\n"
         << "      --imax-small LIST  Small speakers: all, none or FL,FR,...; default all\n"
         << "      --overwrite        Replace existing output\n"

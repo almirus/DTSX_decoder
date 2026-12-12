@@ -45,7 +45,12 @@ int wmain(int argc, wchar_t** argv) {
         }
         print_version();
         dtsx_decode::print_support_author();
-        dtsx_decode::require_ffmpeg_in_path();
+        // FFmpeg is the container demuxer only.  Raw DTS/DTSHD streams are
+        // parsed internally, so requiring FFmpeg for them would break the
+        // documented FFmpeg-free elementary-stream path.
+        if (!dtsx_decode::is_elementary_dts(options.input)) {
+            dtsx_decode::require_ffmpeg_in_path();
+        }
         return dtsx_decode::run_pipeline(options);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';

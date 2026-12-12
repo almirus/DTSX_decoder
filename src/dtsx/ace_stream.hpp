@@ -7,20 +7,27 @@
 
 namespace dtsx {
 
+// DTSAceStreamsetDecoder initialization, Windows C2F17. Advance once per
+// stream payload, including LFE, before handing the seed to BandDequant.
+inline constexpr std::uint32_t kAceStreamsetInitialSeed = 0x10000U;
+
+class AceBitReader;
+
 struct AceWaveformRegistration final {
     std::uint32_t stream_set_id = 0U;
     std::uint32_t stream_index = 0U;
     std::uint32_t speaker_activity_mask = 0U;
     std::uint32_t first_channel = 0U;
     std::uint32_t channel_count = 0U;
-    // DTSX2_ACEW_RegisterObjs stores relabel markers alongside the expanded
-    // physical channel entries.  Keep one two-bit marker per exported
-    // channel (bit 0 = activity 3, bit 1 = activity 12).
+    // Legacy diagnostic flags (activity 3 = 1, activity 12 = 2).
+    // These are not the native SDK's LFE markers (both equal 1).
     std::vector<std::uint8_t> relabel_flags;
     bool left_relabel = false;
     bool right_relabel = false;
 };
 
+// stream_index is the occurrence among matching groups (non-LFE by default),
+// not a physical channel ordinal. Missing groups return zero channels.
 [[nodiscard]] AceWaveformRegistration ace_make_waveform_registration(
     std::uint32_t stream_set_id,
     std::uint32_t stream_index,
@@ -32,6 +39,19 @@ struct AceWaveformRegistration final {
     std::uint32_t stream_index,
     bool stereo);
 
+[[nodiscard]] AceWaveformRegistration ace_make_waveform_registration(
+    std::uint32_t stream_set_id,
+    std::uint32_t stream_index,
+    std::uint32_t speaker_activity_mask,
+    bool stereo,
+    bool lfe);
+
+[[nodiscard]] std::vector<std::uint32_t> ace_waveform_channel_masks(
+    std::uint32_t speaker_activity_mask,
+    std::uint32_t stream_index,
+    bool stereo,
+    bool lfe);
+
 enum class AceCodingMode : std::uint32_t {
     Full = 0U,
     Off = 1U,
@@ -40,6 +60,9 @@ enum class AceCodingMode : std::uint32_t {
 };
 
 struct AceStreamPrefix final {
+    // Full coefficient plane, independent of short/long transform selection.
+    std::uint32_t stream_samples = 1024U;
+    std::uint32_t stream_format = 0U;
     bool stereo = false;
     bool predictive = false;
     std::uint32_t bandwidth_mode = 0U;
@@ -81,6 +104,9 @@ struct AceStreamPrefix final {
     std::array<std::array<std::uint16_t, 22>, 2> refinement_code{};
     std::uint32_t allocation_total_bits = 0U;
     std::uint32_t allocation_available_bits = 0U;
+    // BitAllocation_Process a3[0], passed to BandDequant_SetBitAllocParams.
+    // Physical bits left after allocation syntax minus VQ and fine budgets.
+    std::int32_t allocation_initial_balance = 0;
     std::size_t lts_lag_bits_consumed = 0U;
     std::size_t lts_bits_consumed = 0U;
     std::size_t stream_flags_bits_consumed = 0U;
@@ -337,10 +363,9 @@ void ace_temporal_hole_fill_calc_norm_thresh_low_confidence_homatic(
     std::vector<std::vector<float>>& norms,
     std::vector<std::vector<std::uint8_t>>& active) noexcept;
 
-// Native counterpart: DTSAceTemporalHoleFill_UpdateHistory. Arrays use one
-// contiguous 22-band plane per channel. For ten-channel streams `previous`
-// and `history` are shifted; for seven-channel streams `previous` keeps the
-// per-band minimum and both planes clear bands above `active_bands`.
+// Legacy diagnostic shorthand: uses channel_count as BOTH plane count and
+// transform exponent, accepting only 7/10. This is not the native stream
+// topology. Native decoding must use the explicit planes/exponent API below.
 void ace_temporal_hole_fill_update_history(
     std::uint32_t channel_count,
     std::uint32_t active_bands,
@@ -348,9 +373,9 @@ void ace_temporal_hole_fill_update_history(
     float* previous,
     float* history) noexcept;
 
-// Same native 7/10 algorithms, but `plane_count` is the stream channel
-// count (1..4) used by DTSAceStreamDecoder. `algorithm` is 7 (short /
-// noise-fill) or 10 (long / history-shift).
+// DTSAceTemporalHoleFill_UpdateHistory: `plane_count` is the stream storage
+// channel count (1..4), independent of `algorithm`, the MDCT exponent:
+// 7 (short / noise-fill) or 10 (long / history-shift).
 void ace_temporal_hole_fill_update_history_planes(
     std::uint32_t plane_count,
     std::uint32_t algorithm,
@@ -364,6 +389,7 @@ void ace_temporal_hole_fill_update_history_planes(
 // initialize the native sentinel values before enabling the noise-fill stage.
 class AceTemporalHoleFillHistory final {
 public:
+    // Legacy diagnostic shorthand; native callers pass both arguments.
     void reset(std::uint32_t channel_count) noexcept;
     void reset(std::uint32_t plane_count, std::uint32_t algorithm) noexcept;
     // Native SetCommonParam writes algorithm 7/10 without clearing planes.
@@ -471,6 +497,32 @@ private:
     std::uint32_t bandwidth_mode,
     const AceStreamPrefixState* previous,
     AceStreamPrefixState& state,
-    AceStreamPrefix& prefix) noexcept;
+    AceStreamPrefix& prefix,
+    bool forced_off = false) noexcept;
+
+// Native stream geometry variant; the legacy entry point uses1024 samples.
+[[nodiscard]] AceStreamParseResult parse_ace_stream_prefix(
+    const std::uint8_t* bytes, std::size_t size, bool stereo, bool predictive,
+    std::uint32_t sample_rate, std::uint32_t bandwidth_mode,
+    const AceStreamPrefixState* previous, AceStreamPrefixState& state,
+    AceStreamPrefix& prefix, bool forced_off, std::uint32_t stream_samples) noexcept;
+
+// Sony sub_A5650: model 5 quantized allocation symbols. Limits and optional
+// foundation are before adding the guaranteed channel allocation.
+[[nodiscard]] bool ace_unpack_direct_allocation(
+    AceBitReader& source,
+    const std::array<std::uint16_t, 22>& limits,
+    const std::array<std::uint32_t, 22>* foundation,
+    std::uint32_t coded_bands,
+    std::uint32_t quantization_shift,
+    std::array<std::uint32_t, 22>& output) noexcept;
+
+// ScalarDequant_Finalize updates the persistent predictor after the VQ
+// payload is consumed. These are Q10 decoded norms, before band mean gain.
+// Prefix parsing alone can only save the provisional FineDecode values.
+[[nodiscard]] bool commit_ace_stream_lognorm(
+    AceStreamPrefixState& state,
+    const AceStreamPrefix& prefix,
+    const std::array<std::array<std::int32_t, 22>, 2>& finalized) noexcept;
 
 } // namespace dtsx

@@ -233,7 +233,13 @@ bool unpack_audio_presentation_metadata(
     bitstream::Cursor& source,
     const PreliminaryMetadataHeader& preliminary,
     bool short_form,
-    AudioPresentationMetadata& metadata) noexcept {
+    AudioPresentationMetadata& metadata,
+    const ObjectMetadataIdContext* id_context,
+    const std::vector<AudioPresentationMetadata>* preceding_presentations,
+    const AudioPresentationMetadata* retained_presentation) noexcept {
+    (void)id_context;
+    (void)preceding_presentations;
+    (void)retained_presentation;
     if (preliminary.chunk_id != 241U || !preliminary.primary) {
         return false;
     }
@@ -257,12 +263,12 @@ bool unpack_audio_presentation_metadata(
     }
     metadata.object_count = static_cast<std::uint8_t>(
         source.extract_unsigned(4U) + 1U);
-    metadata.object_count_extended = source.extract_unsigned(1U) != 0U;
+    const bool object_count_extended =
+        source.extract_unsigned(1U) != 0U;
     bool group_metadata = false;
     bool channel_metadata = false;
-    if (metadata.object_count_extended) {
-        metadata.object_count_extension = static_cast<std::uint8_t>(
-            source.extract_unsigned(4U));
+    if (object_count_extended) {
+        (void)source.extract_unsigned(4U);
     } else {
         if (source.extract_unsigned(1U) != 0U) {
             source.fast_forward(11);
@@ -370,7 +376,9 @@ bool unpack_audio_presentation_metadata(
 bool unpack_audio_presentation_object_bodies(
     bitstream::Cursor& source,
     AudioPresentationMetadata& metadata,
-    const std::vector<bool>* waveform_decoder_available) {
+    const std::vector<bool>* waveform_decoder_available,
+    std::uint32_t interaction_tail_boundary) {
+    (void)interaction_tail_boundary;
     if (waveform_decoder_available != nullptr
         && waveform_decoder_available->size()
             != metadata.objects.size()) {

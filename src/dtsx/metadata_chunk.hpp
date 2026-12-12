@@ -2,9 +2,11 @@
 
 #include "bitstream/dtsx_bitstream.hpp"
 #include "bitstream/dtsx_word_buffer.hpp"
+#include "dtsx/metadata_audio_binding.hpp"
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace dtsx {
@@ -22,6 +24,7 @@ struct MetadataElementHeader final {
     std::uint8_t association_type = 0;
     std::uint8_t association_index = 0;
     std::uint8_t payload_first_byte = 0;
+    std::optional<MetadataAudioBinding> audio_binding;
 };
 
 struct MetadataChunkEnvelope final {
@@ -37,6 +40,8 @@ struct MetadataChunkLocation final {
     std::uint32_t element_prefix_bytes = 0;
     MetadataChunkEnvelope envelope;
     std::shared_ptr<const bitstream::WordBuffer> source_words;
+    // Physical ExSS stream index, 4 for Core, 0xFF when provenance is unknown.
+    std::uint8_t parent_stream = 0xFFU;
 };
 
 [[nodiscard]] bool unpack_metadata_chunk_envelope(

@@ -54,7 +54,7 @@ DtsFrameReader::DtsFrameReader(
 bool DtsFrameReader::read(dtsx::ElementaryFrame& frame) {
     while (true) {
         while (input_position_ < input_size_) {
-            const std::optional<dtsx::ElementaryFrame> completed =
+            std::optional<dtsx::ElementaryFrame> completed =
                 assembler_.push(input_[input_position_++]);
             if (completed) {
                 frame = std::move(*completed);

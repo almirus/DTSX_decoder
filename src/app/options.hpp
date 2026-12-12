@@ -16,6 +16,7 @@ enum class RenderMode {
 enum class OutputFormat {
     Wav,
     Wave64,
+    Damf,
 };
 
 struct Options {
@@ -38,6 +39,7 @@ struct Options {
     bool objects_output_bed = false;
     bool mono_tracks = false;
     bool dolby_output = false;
+    bool damf_render_matrix = false;
     bool overwrite = false;
     bool verbose = false;
     bool help = false;
@@ -46,7 +48,13 @@ struct Options {
     bool full_probe = false;
     bool upmix = false;
     bool imax_dsp = false;
-    bool p2_internal = false;
+    // DTS-UHD (P2) decoding uses the internal ACE decoder by default and never
+    // loads a native oracle. `--p2-decoder dll` still selects an external
+    // DTSXDecoder.dll as a differential oracle, and `--p2-decoder internal`
+    // keeps it available for per-access-unit comparison. Nothing is embedded.
+    bool p2_internal = true;
+    bool p2_without_oracle = true;
+    std::filesystem::path p2_oracle_dll;
     bool audio_track_explicit = false;
     bool audio_track_optional = false;
 };

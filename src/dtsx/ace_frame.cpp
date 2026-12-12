@@ -456,14 +456,23 @@ AceFrameParseResult parse_ace_frame_header(
             return AceFrameParseResult::Unsupported;
         }
         header.deemphasis_enabled = value == 0U;
-        if (!read_unary(source, 2U, value) || value != 0U) {
-            return AceFrameParseResult::Unsupported;
-        }
-        header.frame_duration = 1024U;
-        if (!read_unary(source, 2U, value)) {
+        // C34A0 uses a three-symbol finite unary code for both fields.
+        // Tables at 12CB88/12CB98: {1024,512,0}, {48000,44100,0}.
+        // In particular 01 is one symbol, not a one-bit selector followed
+        // by the next field. Keep the zero duration for the codec validator.
+        if (!read_unary(source, 3U, value)) {
             return AceFrameParseResult::Invalid;
         }
-        header.sample_rate = value == 0U ? 48000U : 44100U;
+        constexpr std::array<std::uint32_t, 3U> durations{1024U, 512U, 0U};
+        header.frame_duration = durations[value];
+        if (!read_unary(source, 3U, value)) {
+            return AceFrameParseResult::Invalid;
+        }
+        constexpr std::array<std::uint32_t, 3U> rates{48000U, 44100U, 0U};
+        header.sample_rate = rates[value];
+        if (header.sample_rate == 0U) {
+            return AceFrameParseResult::Unsupported;
+        }
     } else {
         header.deemphasis_enabled = state.deemphasis_enabled;
         header.frame_duration = state.frame_duration;
@@ -475,6 +484,11 @@ AceFrameParseResult parse_ace_frame_header(
         return AceFrameParseResult::Invalid;
     }
     ++stream_set_count;
+    // C3607 / ExtractFrameHeader accepts exactly one registered streamset.
+    // This is the codec's rejected syntax, not a multi-set mixing path.
+    if (stream_set_count != 1U) {
+        return AceFrameParseResult::Unsupported;
+    }
     if (!source.read(1U, value)) {
         return AceFrameParseResult::Invalid;
     }

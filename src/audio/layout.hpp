@@ -13,6 +13,12 @@ struct ChannelLayout {
     std::string ffmpeg_name;
     std::vector<std::string> channels;
     std::uint32_t wave_mask = 0;
+    // Preserve explicit P2 physical labels (SL at110deg, LSS at90deg,
+    // BL at150deg) instead of applying conventional layout aliases.
+    bool native_speaker_names = false;
+    // Optional P2 physical bit for each output slot. Covers native positions
+    // without a conventional channel name and preserves explicit slot order.
+    std::vector<std::uint32_t> native_speakers;
 };
 
 std::optional<ChannelLayout> find_layout(const std::string& name);

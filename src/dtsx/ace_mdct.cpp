@@ -2,6 +2,7 @@
 #include "dtsx/ace_mdct_idle_table.generated.hpp"
 #include "dtsx/ace_mdct_swap_table.generated.hpp"
 #include "dtsx/ace_lts_window_table.generated.hpp"
+#include "dtsx/ace_mdct_q28_tables.generated.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -10,6 +11,183 @@
 #include <limits>
 
 namespace dtsx {
+
+namespace {
+
+bool mdct_native_size(const std::size_t size) noexcept {
+    return size == 128U || size == 256U
+        || size == 512U || size == 1024U;
+}
+
+std::int32_t mdct_wrap_add(const std::int32_t a,
+                           const std::int32_t b) noexcept {
+    return static_cast<std::int32_t>(
+        static_cast<std::uint32_t>(a) + static_cast<std::uint32_t>(b));
+}
+
+std::int32_t mdct_wrap_sub(const std::int32_t a,
+                           const std::int32_t b) noexcept {
+    return static_cast<std::int32_t>(
+        static_cast<std::uint32_t>(a) - static_cast<std::uint32_t>(b));
+}
+
+std::int32_t mdct_multiply_q30(const std::int32_t value,
+                               const std::int32_t coefficient) noexcept {
+    return static_cast<std::int32_t>((static_cast<std::int64_t>(value)
+        * coefficient + 0x20000000LL) >> 30U);
+}
+
+} // namespace
+
+bool ace_mdct_overlap_q28(std::int32_t* const block,
+                          std::int32_t* const history,
+                          const std::size_t overlap_size) noexcept {
+    if (overlap_size == 0U) {
+        return true;
+    }
+    if (block == nullptr || history == nullptr
+        || !mdct_native_size(overlap_size)) {
+        return false;
+    }
+    using namespace native_mdct_q28;
+    const std::int32_t* window = overlap_size == 128U ? kWindow128.data()
+        : overlap_size == 256U ? kWindow256.data()
+        : overlap_size == 512U ? kWindow512.data() : kWindow1024.data();
+    const std::size_t half = overlap_size / 2U;
+    for (std::size_t i = 0U; i < half; ++i) {
+        const std::size_t reverse = half - 1U - i;
+        const auto difference = mdct_wrap_sub(block[reverse],
+            mdct_multiply_q30(history[i], window[i]));
+        const auto updated = mdct_wrap_add(history[i],
+            mdct_multiply_q30(difference, window[overlap_size - 1U - i]));
+        block[reverse] = mdct_wrap_sub(difference,
+            mdct_multiply_q30(updated, window[i]));
+        history[i] = updated;
+    }
+    return true;
+}
+
+bool ace_mdct_overlap_frame_q28(AceMdctHistoryBank& history,
+                                const std::size_t channel,
+                                std::vector<std::int32_t>& transformed,
+                                const std::size_t transform_size,
+                                const std::size_t previous_transform_size) noexcept {
+    if (transformed.size() != AceMdctHistoryBank::kHistorySamples
+        || !mdct_native_size(transform_size)
+        || (previous_transform_size != 0U
+            && !mdct_native_size(previous_transform_size))
+        || channel >= history.channel_count()) {
+        return false;
+    }
+    auto* const state = history.channel(channel);
+    auto overlap_size = (std::min)(transform_size, previous_transform_size);
+    auto* overlap = state + AceMdctHistoryBank::kHistorySamples - overlap_size / 2U;
+    for (std::size_t offset = 0U; offset < transformed.size(); offset += transform_size) {
+        auto* const current = transformed.data() + offset;
+        if (!ace_mdct_overlap_q28(current, overlap, overlap_size)) {
+            return false;
+        }
+        overlap = current + transform_size / 2U;
+        overlap_size = transform_size;
+    }
+    std::vector<std::int32_t> emitted(state, state + AceMdctHistoryBank::kHistorySamples);
+    std::copy(transformed.begin(), transformed.end(), state);
+    transformed = std::move(emitted);
+    history.set_transform_size(transform_size);
+    return true;
+}
+
+bool ace_mdct_scale_spectrum_q28(std::vector<std::int32_t>& spectrum,
+                                const std::size_t transform_size) noexcept {
+    if (spectrum.size() != 1024U || !mdct_native_size(transform_size)) {
+        return false;
+    }
+    const std::size_t index = transform_size == 128U ? 0U
+        : transform_size == 256U ? 1U : transform_size == 512U ? 2U : 3U;
+    const auto scalar = native_mdct_q28::kInverseWindow[index];
+    for (auto& value : spectrum) {
+        value = static_cast<std::int32_t>((static_cast<std::int64_t>(value)
+            * scalar + 0x8000000LL) >> 28U);
+    }
+    return true;
+}
+
+bool ace_mdct_transform_q28(std::vector<std::int32_t>& workspace,
+                            const std::uint32_t exponent) noexcept {
+    if (workspace.size() != 1024U || exponent < 7U || exponent > 10U) {
+        return false;
+    }
+    // D0C30 uses the same four-index swap sequence as the source tables.
+    // CF8D0's SSE add/sub and scalar tail both wrap at 32 bits.
+    if (!ace_mdct_bitreversal_permutation_reference(workspace, exponent)
+        || !ace_mdct_walsh_tcl_scalar_reference(workspace, exponent)) {
+        return false;
+    }
+    const auto multiply = [](const std::int32_t a, const std::int32_t b) {
+        // CEF70 does not saturate the exceptional INT_MIN*INT_MIN case.
+        return static_cast<std::int32_t>((static_cast<std::int64_t>(a) * b
+            + 0x40000000LL) >> 31U);
+    };
+    const std::size_t active = std::size_t{1U} << exponent;
+    // CEF70's first loop fuses spans2/4/8 into eight-word groups;
+    // its middle loop handles16..N/4 and its tail fusesN/2,N.
+    // Each fused subtraction adds independently rounded products. Modular
+    // subtraction is associative, so retain those separate products here.
+    // This preserves the source's intermediate wraps and sign extension.
+    for (std::size_t stage = 0U, span = 2U; span <= active; ++stage, span <<= 1U) {
+        const auto* const low = native_mdct_q28::kLT[stage];
+        const auto* const high = native_mdct_q28::kUT[stage];
+        for (std::size_t base = 0U; base < active; base += span) {
+            for (std::size_t i = 0U; i < span / 2U; ++i) {
+                auto& left = workspace[base + i];
+                auto& right = workspace[base + span - 1U - i];
+                const auto difference = mdct_wrap_sub(right, multiply(left, low[i]));
+                left = mdct_wrap_add(left, multiply(difference, high[i]));
+                right = mdct_wrap_sub(difference, multiply(left, low[i]));
+            }
+        }
+    }
+    std::reverse(workspace.begin(), workspace.begin() + static_cast<std::ptrdiff_t>(active));
+    return true;
+}
+
+bool ace_mdct_inverse_frame_q28(AceMdctHistoryBank& history,
+                                const std::size_t channel,
+                                std::vector<std::int32_t>& spectrum,
+                                const std::size_t transform_size,
+                                const std::size_t previous_transform_size) noexcept {
+    if (spectrum.size() != 1024U || !mdct_native_size(transform_size)
+        || (previous_transform_size != 0U && !mdct_native_size(previous_transform_size))
+        || channel >= history.channel_count()) {
+        return false;
+    }
+    auto scaled = spectrum;
+    if (!ace_mdct_scale_spectrum_q28(scaled, transform_size)) {
+        return false;
+    }
+    std::uint32_t exponent = 0U;
+    if (!ace_mdct_set_window_size(transform_size, exponent)) {
+        return false;
+    }
+    const std::size_t blocks = 1024U / transform_size;
+    std::vector<std::int32_t> scratch(1024U), workspace(1024U);
+    for (std::size_t block = 0U; block < blocks; ++block) {
+        for (std::size_t i = 0U; i < transform_size; ++i) {
+            workspace[i] = scaled[block + i * blocks];
+        }
+        if (!ace_mdct_transform_q28(workspace, exponent)) {
+            return false;
+        }
+        std::copy_n(workspace.begin(), transform_size, scratch.begin()
+            + static_cast<std::ptrdiff_t>(block * transform_size));
+    }
+    if (!ace_mdct_overlap_frame_q28(history, channel, scratch,
+            transform_size, previous_transform_size)) {
+        return false;
+    }
+    spectrum = std::move(scratch);
+    return true;
+}
 
 bool ace_mdct_set_window_size(
     const std::size_t window_size,
@@ -1003,6 +1181,83 @@ bool ace_make_window(
     return true;
 }
 
+bool ace_mdct_overlap_frame_f32(
+    AceMdctHistoryBank& history,
+    std::size_t channel,
+    std::vector<float>& samples,
+    std::size_t transform_size,
+    std::size_t previous_transform_size) noexcept {
+    if (samples.size() != AceMdctHistoryBank::kHistorySamples
+        || (transform_size != 128U && transform_size != 256U
+            && transform_size != 512U && transform_size != 1024U)
+        || samples.size() % transform_size != 0U
+        || channel >= history.channel_count()) {
+        return false;
+    }
+    const auto window_size_for = [](const std::size_t size) {
+        return size == 128U ? AceMdctWindowSize::Size128
+            : size == 256U ? AceMdctWindowSize::Size256
+            : size == 512U ? AceMdctWindowSize::Size512
+            : AceMdctWindowSize::Size1024;
+    };
+    const auto load_window = [&](const std::size_t size,
+                                 std::vector<float>& target) {
+        std::vector<std::int32_t> table;
+        if (!ace_mdct_window_coefficients(
+                window_size_for(size), table)
+            || table.size() != size) {
+            return false;
+        }
+        target.resize(size);
+        for (std::size_t index = 0U; index < size; ++index) {
+            target[index] = static_cast<float>(table[index]) / 2147483648.0F;
+        }
+        return true;
+    };
+    float* const state = history.float_plane(channel);
+    if (state == nullptr) {
+        return false;
+    }
+    // DTSAceMdct_Inverse_Process: the first block overlaps against the tail
+    // of the persistent plane using a5 = min(current, previous); every later
+    // block takes the preceding block's second half and the full current
+    // size.  OverlapAdd only touches a2[0, a5/2) and a3[0, a5/2).
+    const std::size_t previous_transform = previous_transform_size == 0U
+        ? 1024U : previous_transform_size;
+    std::size_t overlap_size =
+        (std::min)(transform_size, previous_transform);
+    std::vector<float> window;
+    if (!load_window(overlap_size, window)) {
+        return false;
+    }
+    float* overlap_plane = state
+        + (AceMdctHistoryBank::kHistorySamples - overlap_size / 2U);
+    const std::size_t block_count = samples.size() / transform_size;
+    for (std::size_t block = 0U; block < block_count; ++block) {
+        float* const current = samples.data() + block * transform_size;
+        if (!ace_overlap_add_f32_native(
+                current, overlap_plane, window.data(), overlap_size)) {
+            return false;
+        }
+        overlap_plane = current + transform_size / 2U;
+        if (overlap_size != transform_size) {
+            overlap_size = transform_size;
+            if (!load_window(overlap_size, window)) {
+                return false;
+            }
+        }
+    }
+    // The frame handed to the caller is the plane as it stood before this
+    // access unit; the freshly overlapped scratch only becomes visible one
+    // frame later.  This is the native copy order in Inverse_Process.
+    std::vector<float> emitted(state,
+        state + AceMdctHistoryBank::kHistorySamples);
+    std::copy(samples.begin(), samples.end(), state);
+    samples = std::move(emitted);
+    history.set_transform_size(transform_size);
+    return true;
+}
+
 bool ace_inverse_transform_reference(
     const std::vector<float>& coefficients,
     std::vector<float>& samples) noexcept {
@@ -1018,10 +1273,9 @@ bool ace_inverse_transform_reference(
         return false;
     }
     // DTSAceMdct_Inverse_Process scales every 0x400-float input block by
-    // DTS_INVSQRTWINDOW_LENGTH[3] (0x3d000000 = 1/sqrt(1024)) before the
+    // DTS_INVSQRTWINDOW_LENGTH[exponent-7] (1/sqrt(transform_size)) before the
     // Walsh/rotation/reverse MDCT pipeline.  Keep that native scale here;
-    // omitting it produces a deterministic 32x amplitude error even though
-    // the transform shape looks correct.
+    // omitting it produces a sqrt(transform_size) amplitude error.
     std::vector<float> scaled(coefficients.size());
     const float inverse_sqrt_window = ace_inverse_sqrt_window(
         transform_size);
@@ -1032,29 +1286,26 @@ bool ace_inverse_transform_reference(
     for (std::size_t index = 0U; index < coefficients.size(); ++index) {
         scaled[index] = coefficients[index] * inverse_sqrt_window;
     }
-    // Closed-form DCT-IV is the current synthesis kernel: it matches the
-    // overlap time order of Sony DTS_ACE_MDCT_TRANSFORM.  The literal float
-    // Walsh+BackwardRotate+ReverseOrdering port is behind
-    // DTSX_P2_NATIVE_MDCT_F32=1 until its Kinsetsu |corr| meets or exceeds
-    // DCT-IV (2s: 0.344 vs 0.416).
-    if (const char* value = std::getenv("DTSX_P2_NATIVE_MDCT_F32")) {
-        if (value[0] == '1') {
-            std::uint32_t exponent = 0U;
-            if (!ace_mdct_set_window_size(transform_size, exponent)) {
-                samples.clear();
-                return false;
-            }
-            std::vector<float> workspace(1024U, 0.0F);
-            std::copy(scaled.begin(), scaled.end(), workspace.begin());
-            if (!ace_mdct_native_transform_f32(workspace, exponent)) {
-                samples.clear();
-                return false;
-            }
-            samples.assign(workspace.begin(),
-                workspace.begin()
-                    + static_cast<std::ptrdiff_t>(transform_size));
-            return true;
+    // Sony TRANSFORM is sqrt(2) * reverse(DCT-IV), as independently
+    // checked for every native size. A plain DCT-IV has different time
+    // ordering and gain. Use the literal float port for internal synthesis;
+    // retain the old mathematical path only as an explicit diagnostic.
+    const char* diagnostic = std::getenv("DTSX_P2_NATIVE_MDCT_F32");
+    if (diagnostic == nullptr || diagnostic[0] != '0') {
+        std::uint32_t exponent = 0U;
+        if (!ace_mdct_set_window_size(transform_size, exponent)) {
+            samples.clear();
+            return false;
         }
+        std::vector<float> workspace(1024U, 0.0F);
+        std::copy(scaled.begin(), scaled.end(), workspace.begin());
+        if (!ace_mdct_native_transform_f32(workspace, exponent)) {
+            samples.clear();
+            return false;
+        }
+        samples.assign(workspace.begin(),
+            workspace.begin() + static_cast<std::ptrdiff_t>(transform_size));
+        return true;
     }
     return ace_dct4_reference(scaled, samples);
 }
@@ -1355,9 +1606,9 @@ bool ace_dct4_reference(
     output.assign(length, 0.0F);
     const double pi_over_four =
         0.7853981633974483096156608458199;
-    // DTS_ACE_MDCT_TRANSFORM is BitreversalPermutation (inside Walsh) +
-    // WalshTransform + BackwardRotate + ReverseOrdering, which composes to
-    // an unnormalized DCT-IV.  Walsh butterflies are plain add/sub with no
+    // Mathematical DCT-IV reference. Native DTS_ACE_MDCT_TRANSFORM adds
+    // sqrt(2) gain and reverses this output after the Walsh/rotation stages.
+    // Walsh butterflies are plain add/sub with no
     // 1/sqrt(2) per stage.  Inverse_Process already multiplies the 1024-bin
     // plane by DTS_INVSQRTWINDOW_LENGTH = 1/sqrt(N) before that pipeline, so
     // the orthonormal sqrt(2/N) factor must not be applied here: it stacked

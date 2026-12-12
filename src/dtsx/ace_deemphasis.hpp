@@ -11,14 +11,15 @@ namespace dtsx {
     float previous) noexcept;
 
 // Native DTSAceDeEmphasis_FilterProcess fixed-point recurrence. `coefficient`
-// is Q31 and the input/output vectors contain signed Q28 samples.
+// is Q31. Input is signed Q28; the doubled recurrence emits signed Q29
+// and carries Q29 history. This is why the final shift changes from3 to2.
 [[nodiscard]] std::int32_t ace_deemphasis_channel_q31(
     std::vector<std::int32_t>& samples,
     std::int32_t previous,
     std::int32_t coefficient) noexcept;
 
 // Final native ACE PCM shift/saturation after LTS and optional de-emphasis.
-// The TCL decoder uses shift=2 when de-emphasis ran, otherwise shift=3.
+// Windows CAA70 uses shift=2 for Q29 after de-emphasis, otherwise3 for Q28.
 void ace_finalize_pcm_q28(
     std::vector<std::int32_t>& samples,
     bool deemphasis_applied) noexcept;

@@ -30,7 +30,7 @@ container demultiplexing and supported channel-bed decoding. Its main areas are:
 - DTS Core, DTS-HD, XLL, LBR, ExSS, and UHD stream processing;
 - legacy DTS:X object metadata and waveform extraction;
 - object rendering to common surround and height layouts;
-- experimental internal ACE/P2 decoding with runtime fallback;
+- experimental internal ACE/P2 decoding; the product P2 path is DLL-free;
 - multichannel PCM24 WAV and RF64 output;
 - metadata and object-sidecar export for analysis workflows.
 
@@ -51,12 +51,19 @@ are outside the currently supported CLI scope.
 
 - Windows x64 with the Microsoft Visual C++ toolchain (C++17), or Linux
   (other POSIX systems should work) with a C++17 compiler (GCC or Clang);
-- FFmpeg and FFprobe available through `PATH`, or supplied explicitly through
-  command-line options.
+- FFmpeg available through `PATH` for container inputs (`mkv`, `mka`, `mp4`,
+  `m4a`, `m2ts`). Raw `.dts`/`.dtshd` elementary streams are parsed and decoded
+  internally and need no FFmpeg.
 
-On Linux, DTS-UHD (P2) decoding is not available: it relies on the
-embedded Windows `DTSXDecoder.dll`. DTS Core, DTS-HD and legacy DTS:X
-(ExSS/XLL object audio) decode the same as on Windows.
+DTS-UHD (P2) decoding is DLL-free on every platform: it uses the internal ACE
+decoder and ships no `DTSXDecoder.dll`. The native decoder is only a
+differential oracle, is never used for PCM, and is loaded from an external file
+when explicitly requested with `--p2-decoder dll`/`internal` plus
+`--p2-oracle-dll PATH` (or `DTSX_P2_ORACLE_DLL`); it is compiled out of
+non-Windows builds entirely. `tools/regression/p2_internal_only_linux.sh` and
+`tools/regression/p2_internal_only_corpus.ps1` verify that the internal decoder
+reproduces the native oracle's PCM24 bit-for-bit. DTS Core, DTS-HD and legacy
+DTS:X (ExSS/XLL object audio) decode the same on both platforms.
 
 ## Build
 
@@ -176,7 +183,8 @@ film_7.1.wav
 | Параметр | Влияние |
 |---|---|
 | `-i`, `--input PATH` | Входной контейнер или elementary stream. Разрешены `.mkv`, `.mka`, `.mp4`, `.m4a`, `.m2ts`, `.dts`, `.dtshd`. |
-| `-o`, `--output PATH` | Явный путь выходного WAV. Указанное имя никогда не переписывается. |
+| `-o`, `--output PATH` | Явный путь выходного файла. Для DAMF требуется расширение `.atmos`. |
+| `--output-format FORMAT` | `wav` (по умолчанию), `w64` или `damf`. |
 | `--audio-track N` | Номер аудиодорожки среди аудиодорожек, начиная с нуля. Передаётся FFprobe и FFmpeg как `a:N`. |
 | `--layout NAME` | Обязательный выходной layout, если FFprobe не сообщил однозначный layout. Определяет количество, назначение и порядок каналов. |
 | `--sample-rate HZ` | Частота выходного PCM. Без параметра сохраняется частота выбранной дорожки. |
@@ -187,13 +195,42 @@ film_7.1.wav
 | `--objects-output-bed` | Только с `--objects-output-dir`: добавить `bed.wav` и `bed.json` — многоканальный bed без объектов для будущего object-viewer. |
 | `--imax-dsp` | Только для потока с IMAX Type1 Certified Content применить восстановленный AVRx0-профиль: 70 Гц, относительный LFE trim +10 дБ и bass collection из каналов Small. |
 | `--imax-small LIST` | Конфигурация физических колонок для `--imax-dsp`: `all` (по умолчанию), `none` или имена через запятую, например `FC,SL,SR`. Small-канал проходит HP4 70 Гц, а его LP4-бас суммируется в LFE; Large остаётся полнополосным. |
-| `--p2-decoder MODE` | Только Windows. P2 backend: `dll` (по умолчанию) или `internal` для диагностического ACE PCM. Внутренний backend использует DLL fallback, пока не покрыты все каналы кадра. |
-| `--ffmpeg PATH` | Явный путь к `ffmpeg` (`ffmpeg.exe` на Windows). По умолчанию используется `ffmpeg` из `PATH`. |
-| `--ffprobe PATH` | Явный путь к `ffprobe` (`ffprobe.exe` на Windows). По умолчанию используется `ffprobe` из `PATH`. |
+| `--p2-decoder MODE` | По умолчанию `internal-only`: PCM декодируется собственным ACE/MDCT → STL/DRC/LnD → limiter; `DTSXDecoder.dll` в поставку не входит и для декодирования не нужна. `dll` использует внешнюю native-библиотеку как oracle, `internal` — как эталон для пофреймового сравнения с fallback. Приёмочные регрессии `tools/regression/p2_internal_only_corpus.ps1` (Windows) и `tools/regression/p2_internal_only_linux.sh` (POSIX) проверяют P2-потоки в девяти выходных конфигурациях от mono до 7.1.4: PCM собственного декодера побитово совпадает с native oracle, включая muted и восстановленные после ошибки ACE access units. На не-Windows сборках oracle отсутствует, а `--p2-decoder dll`/`internal` завершаются явной ошибкой. Общий layout engine, преобразование частоты, динамический object mix и другие неподдержанные геометрии завершают `internal-only` явной ошибкой. Ошибка ACE внутри потока не завершает декодирование: как и native `dtsx_decoder_process`, кадр не выдаёт PCM и поток продолжается со следующего sync frame. |
+| `--p2-oracle-dll PATH` | Путь к внешней `DTSXDecoder.dll` для `--p2-decoder dll`/`internal`. Если не задан, используется `DTSX_P2_ORACLE_DLL`, затем `DTSXDecoder.dll` рядом с исполняемым файлом и `..\win\x64\DTSXDecoder.dll`. Для декодирования по умолчанию не требуется. |
 | `--overwrite` | Разрешить замену существующего выходного файла. Без флага существующий файл сохраняется. |
 | `--verbose` | Показать probe-информацию, channel order и запускаемые дочерние процессы. |
 | `--help` | Показать справку и успешно завершить работу. |
 | `--version` | Показать версию. |
+
+### Экспорт отдельной сцены в DAMF
+
+```powershell
+dtsx-decode -i film.mkv --output-format damf -o film.atmos
+```
+
+Создаются `film.atmos`, `film.atmos.audio` (CAF PCM24) и `film.atmos.metadata`.
+Bed хранится отдельными каналами в порядке Dolby `L R C LFE Lss Rss Lrs Rrs Lts Rts`, с привязкой
+по физическим каналам DTS. Точечные объекты остаются независимыми дорожками.
+Их координаты и усиление записываются с позицией в сэмплах при каждом изменении
+на границе декодированного блока. Без `-o` используется имя входного файла с расширением `.atmos`.
+
+Передние и задние потолочные каналы `TFL/TFR/TBL/TBR` экспортируются как отдельные
+неподвижные объекты в четырёх верхних углах пространства DAMF с привязкой к колонкам.
+
+Экспорт использует исходный bed и частоту. Принимаются DTS-HD и legacy DTS:X
+с поддерживаемой раскладкой bed и точечными объектами, а также поканальные
+миксы DTS-UHD/P2 с поддерживаемой исходной раскладкой. Для P2 используется PCM
+обычного P2-декодера, раскладка определяется по потоку. Отдельные объектные сцены
+P2 и позиции вне поддерживаемой раскладки вызывают ошибку.
+
+`--damf-render-matrix` сводит матричные объекты DTS:X (режимы 2 и 3) в исходные
+каналы bed и потолочные дорожки `TFL/TFR/TBL/TBR` через DTS:X-рендерер.
+Точечные объекты сохраняются отдельно. DAMF содержит уже применённые коэффициенты
+в PCM, поэтому при рендере в другую раскладку результат может отличаться от DTS:X.
+
+```powershell
+dtsx-decode -i film.mkv --output-format damf --damf-render-matrix -o film.atmos
+```
 
 Поддерживаемые layouts первого этапа:
 
@@ -224,8 +261,9 @@ DTS-UHD/ACE/P2 оставлен отдельным низкоприоритет�
 ## Сборка и lint
 
 Поддерживаются Windows x64 с Microsoft Visual C++ и Linux с GCC или Clang.
-Для сборки нужен компилятор с поддержкой C++17; для работы — `ffmpeg` и
-`ffprobe` в `PATH` либо явные пути через параметры командной строки.
+Для сборки нужен компилятор с поддержкой C++17; для контейнерных входов
+(`mkv`, `mka`, `mp4`, `m4a`, `m2ts`) нужен `ffmpeg` в `PATH`. Elementary-потоки
+`.dts`/`.dtshd` разбираются и декодируются внутренним кодом и без FFmpeg.
 
 На Windows:
 
@@ -260,9 +298,10 @@ README и лицензиями доступен в Artifacts в течение 3
 Теги с prerelease-суффиксом публикуются как предварительные версии. Архивы
 Releases сохраняются независимо от срока хранения Artifacts.
 
-Linux поддерживает DTS Core, DTS-HD и legacy DTS:X с объектным аудио ExSS/XLL.
-Декодирование DTS-UHD/P2 на Linux недоступно: этот путь зависит от встроенной
-Windows-библиотеки `DTSXDecoder.dll`.
+Linux поддерживает DTS Core, DTS-HD, legacy DTS:X с объектным аудио ExSS/XLL и
+DTS-UHD/P2. P2 декодируется внутренним ACE-декодером; `DTSXDecoder.dll` в
+поставку не входит и на Linux вообще не компилируется. Совпадение PCM между
+Windows- и Linux-сборками проверяет `tools/regression/p2_internal_only_linux.sh`.
 
 Проверка форматирования и состава исходников:
 

@@ -2,6 +2,7 @@
 
 #include "audio/dca_bed_decoder.hpp"
 #include "dtsx/frame_assembler.hpp"
+#include "dtsx/audio_presentation_binding_cache.hpp"
 #include "dtsx/frame_sync.hpp"
 #include "dtsx/object_metadata_block.hpp"
 #include "dtsx/preliminary_metadata.hpp"
@@ -118,6 +119,8 @@ private:
     std::vector<AssociatedWaveformLayout>
         associated_waveform_layout_state_;
     std::uint32_t waveform_channel_count_state_ = 0U;
+    dtsx::AudioPresentationBindingCache presentation_bindings_;
+    std::array<std::vector<std::vector<dtsx::ObjectMetadataBlock>>, 5> presentation_object_state_;
     std::vector<dtsx::ObjectMetadataBlock> object_state_;
     std::uint32_t metadata_speaker_activity_mask_ = 0;
     bool alternative_presentation_gain_present_ = false;

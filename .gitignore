@@ -18,7 +18,8 @@
 /.idea/
 /src/.idea/
 
-# The release build embeds only these runtime resources.
+# The native DTS-UHD reference decoder is not embedded in the product anymore;
+# it stays in the repository as the external differential oracle only.
 /bin/*
 !/bin/win/
 /bin/win/*

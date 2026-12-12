@@ -22,6 +22,7 @@ decode_object_alternative_presentation_gain_q23(
     std::uint8_t point_gain_code,
     std::int32_t presentation_gain_q23 = 0x800000) noexcept;
 
+// Presentation input is native Q15 promoted by8; destination rounding stays in Q15.
 [[nodiscard]] std::int32_t decode_object_destination_gain_q23(
     std::uint8_t gain_code,
     std::int32_t presentation_gain_q23 = 0x800000) noexcept;

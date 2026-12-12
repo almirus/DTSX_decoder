@@ -163,6 +163,113 @@ bool ace_lts_process_steady_state_q31(
     return true;
 }
 
+bool ace_lts_process_q31(
+    AceLtsHistory& state,
+    std::vector<std::int32_t>& samples,
+    const bool enabled,
+    const std::uint32_t lag,
+    const std::uint32_t filter_index) noexcept {
+    const auto next_index = enabled ? filter_index : 0U;
+    const auto next_lag = enabled ? lag : 0U;
+    const auto valid = [](std::uint32_t index, std::size_t distance) {
+        return index < 29U && (index == 0U || (distance >= 2U && distance <= 1022U));
+    };
+    if (samples.size() != 1024U
+        || (!state.samples.empty() && state.samples.size() != 1024U)
+        || !valid(next_index, next_lag)
+        || !valid(state.pending_filter_index, state.pending_lag)
+        || !valid(state.filter_index, state.lag)) { return false; }
+    const auto curr_index = state.pending_filter_index;
+    const auto curr_lag = state.pending_lag;
+    const auto prev_index = state.filter_index;
+    const auto prev_lag = state.lag;
+    std::vector<std::int32_t> buffer(2048U, 0);
+    if (!state.samples.empty()) {
+        std::copy(state.samples.begin(), state.samples.end(), buffer.begin());
+    }
+    std::copy(samples.begin(), samples.end(), buffer.begin() + 1024U);
+    const auto add = [](std::int32_t a, std::int32_t b) {
+        return static_cast<std::int32_t>(static_cast<std::uint32_t>(a)
+            + static_cast<std::uint32_t>(b));
+    };
+    const auto subtract = [](std::int32_t a, std::int32_t b) {
+        return static_cast<std::int32_t>(static_cast<std::uint32_t>(a)
+            - static_cast<std::uint32_t>(b));
+    };
+    const auto multiply = [](std::int32_t a, std::int32_t b, unsigned point) {
+        return static_cast<std::int32_t>((static_cast<std::int64_t>(a) * b
+            + (std::int64_t{1} << (point - 1U))) >> point);
+    };
+    const auto& previous = kLtsCoefficients[prev_index];
+    const auto& current = kLtsCoefficients[curr_index];
+    const auto delta = static_cast<std::int64_t>(current[0]) - previous[0];
+    const auto magnitude = delta < 0 ? -delta : delta;
+    const auto& window = magnitude < 0x20000000LL
+        ? native_lts_windows::kLtsLoWindow102
+        : magnitude < 0x40000000LL
+            ? native_lts_windows::kLtsWindow102
+            : native_lts_windows::kLtsHiWindow102;
+    const bool both = prev_index != 0U && curr_index != 0U;
+    const bool same_lag = both && prev_lag == curr_lag && curr_lag != 15U;
+    for (std::size_t n = 0U; n < 1024U; ++n) {
+        const auto position = 1024U + n;
+        const auto fir = [&](std::size_t distance,
+            const std::array<std::int32_t, 3U>& coefficients, unsigned point) {
+            const auto center = position - distance;
+            const auto adjacent = add(buffer[center - 1U], buffer[center + 1U]);
+            const auto outer = add(buffer[center - 2U], buffer[center + 2U]);
+            return add(add(multiply(buffer[center], coefficients[0], point),
+                multiply(adjacent, coefficients[1], point)),
+                multiply(outer, coefficients[2], point));
+        };
+        const std::array<std::int32_t, 3U> old_coeff{
+            previous[0], previous[1], previous[2]};
+        const std::array<std::int32_t, 3U> new_coeff{
+            current[0], current[1], current[2]};
+        auto value = buffer[position];
+        if (n < 102U && (curr_index != 0U || prev_index != 0U)) {
+            if (same_lag) {
+                auto interpolated = old_coeff;
+                for (std::size_t i = 0U; i < 3U; ++i) {
+                    interpolated[i] = add(old_coeff[i], multiply(
+                        subtract(new_coeff[i], old_coeff[i]), window[n], 30U));
+                }
+                value = add(value, fir(curr_lag, interpolated, 31U));
+            } else if (both) {
+                const auto old_value = fir(prev_lag, old_coeff, 31U);
+                const auto new_value = fir(curr_lag, new_coeff, 31U);
+                value = add(add(value, old_value), multiply(
+                    subtract(new_value, old_value),
+                    native_lts_windows::kLtsWindow102[n], 30U));
+            } else {
+                const auto weight = curr_index != 0U
+                    ? native_lts_windows::kLtsWindow102[n]
+                    : 0x40000000 - native_lts_windows::kLtsWindow102[n];
+                auto weighted = curr_index != 0U ? new_coeff : old_coeff;
+                for (auto& coefficient : weighted) {
+                    coefficient = multiply(coefficient, weight, 31U);
+                }
+                value = add(value, fir(curr_index != 0U ? curr_lag : prev_lag,
+                    weighted, 30U));
+            }
+        } else if (curr_index != 0U) {
+            value = add(value, fir(curr_lag, new_coeff, 31U));
+        }
+        // CD920 operates in-place: lagged reads see earlier filtered samples.
+        buffer[position] = value;
+    }
+    samples.assign(buffer.begin() + 1024U, buffer.end());
+    state.samples = samples;
+    state.filter_index = curr_index;
+    state.lag = curr_lag;
+    state.center_q31 = current[0];
+    state.adjacent_q31 = current[1];
+    state.outer_q31 = current[2];
+    state.pending_filter_index = next_index;
+    state.pending_lag = next_lag;
+    return true;
+}
+
 namespace {
 
 constexpr float kQ31ToFloat = 1.0F / 2147483648.0F;
@@ -226,11 +333,16 @@ bool ace_lts_process_f32(
     if (samples.empty()) {
         return false;
     }
-    const std::uint32_t curr_index = enabled ? filter_index : 0U;
-    const std::uint32_t curr_lag = enabled ? lag : 0U;
-    if (curr_index >= 29U) {
+    const std::uint32_t next_index = enabled ? filter_index : 0U;
+    const std::uint32_t next_lag = enabled ? lag : 0U;
+    if (next_index >= 29U || state.pending_filter_index >= 29U) {
         return false;
     }
+    // Initialize sets queue length=2 and both entries zero. SetControlParam
+    // shifts +120 into +112, then stores the new controls at +120; Apply
+    // copies +112 into its current control slot (+96), not the new +120.
+    const std::uint32_t curr_index = state.pending_filter_index;
+    const std::uint32_t curr_lag = state.pending_lag;
     const std::uint32_t prev_index = state.filter_index;
     const std::uint32_t prev_lag = static_cast<std::uint32_t>(state.lag);
     const bool curr_on = curr_index != 0U;
@@ -254,7 +366,12 @@ bool ace_lts_process_f32(
     const bool same_lag = prev_on && curr_on && prev_lag == curr_lag
         && curr_lag != 15U;
     const bool head_window = !same_lag || prev_index != curr_index;
-    const auto& window = lts_window_for_delta(std::fabs(c_new - c_old));
+    // ApplyTimeDomainFilter uses a1+40 (BASE) for on/off, changed lag and
+    // the special lag=15 branch. Delta-selected LO/BASE/HI (v19) is used
+    // only to interpolate coefficients when both filters share one lag.
+    const auto& window = same_lag
+        ? lts_window_for_delta(std::fabs(c_new - c_old))
+        : native_lts_windows::kLtsWindow102;
     const std::size_t head = head_window
         ? (std::min)(kLtsWindow, samples.size()) : 0U;
 
@@ -299,6 +416,8 @@ bool ace_lts_process_f32(
                      buffer.end());
     state.lag = curr_on ? static_cast<std::size_t>(curr_lag) : 0U;
     state.filter_index = curr_index;
+    state.pending_filter_index = next_index;
+    state.pending_lag = next_lag;
     std::int32_t center = 0;
     std::int32_t adjacent = 0;
     std::int32_t outer = 0;

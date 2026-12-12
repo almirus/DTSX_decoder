@@ -32,20 +32,8 @@ if not exist "bin\obj\dtsx-decode" mkdir "bin\obj\dtsx-decode"
 if not exist "bin\obj\dcadec" mkdir "bin\obj\dcadec"
 del /q "bin\obj\dtsx-decode\*.obj" "bin\obj\dcadec\*.obj" 2>nul
 
-for %%F in (
-  "bin\win\x64\DTSXDecoder.dll"
-  "bin\win\x64\MSVCP140_APP.dll"
-  "bin\win\x64\VCCORLIB140_APP.dll"
-  "bin\win\x64\VCRUNTIME140_1_APP.dll"
-  "bin\win\x64\VCRUNTIME140_APP.dll"
-) do if not exist "%%~F" (
-  echo P2 runtime resource not found: %%~F
-  exit /b 1
-)
-
-rc /nologo /fo "bin\obj\dtsx-decode\p2_resources.res" ^
-  src\io\p2_resources.rc
-if errorlevel 1 exit /b 1
+rem The decoder no longer embeds DTSXDecoder.dll: P2 decoding is internal and
+rem the native oracle is loaded from an external file only when requested.
 
 cl /nologo /O2 /W0 /TC /D_CRT_SECURE_NO_WARNINGS ^
   /D_USE_MATH_DEFINES /DNDEBUG /Ithird_party\dcadec ^
@@ -87,7 +75,7 @@ cl /nologo /std:c++17 /utf-8 /EHsc /O2 /W4 ^
   src\dtsx\xll_frame_decoder.cpp src\dtsx\xll_navigation.cpp ^
   src\dtsx\xll_prediction.cpp src\io\dts_frame_reader.cpp ^
   src\io\ffmpeg.cpp src\io\object_sidecar_writer.cpp ^
-  src\io\object_stem_writer.cpp src\io\process.cpp src\io\wav_writer.cpp ^
+  src\io\object_stem_writer.cpp src\io\process.cpp src\io\wav_writer.cpp src\io\damf_writer.cpp ^
   src\io\p2_decoder.cpp ^
   src\render\gain_interpolator.cpp src\render\imax_post_processor.cpp ^
   src\render\layout_panner.cpp ^
@@ -164,6 +152,7 @@ cl /nologo ^
   bin\obj\dtsx-decode\object_stem_writer.obj ^
   bin\obj\dtsx-decode\process.obj ^
   bin\obj\dtsx-decode\wav_writer.obj ^
+  bin\obj\dtsx-decode\damf_writer.obj ^
   bin\obj\dtsx-decode\p2_decoder.obj ^
   bin\obj\dtsx-decode\gain_interpolator.obj ^
   bin\obj\dtsx-decode\imax_post_processor.obj ^
@@ -192,7 +181,6 @@ cl /nologo ^
   bin\obj\dcadec\interpolator_float.obj ^
   bin\obj\dcadec\lbr_decoder.obj bin\obj\dcadec\ta.obj ^
   bin\obj\dcadec\xll_decoder.obj ^
-  bin\obj\dtsx-decode\p2_resources.res ^
   /Fe:"%OUTPUT_EXE%"
 if errorlevel 1 exit /b 1
 

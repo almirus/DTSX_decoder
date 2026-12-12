@@ -30,6 +30,8 @@ std::optional<StreamPacking> classify_sync_word(
         return StreamPacking::ExtensionLittleEndian;
     case kUhdSyncFrameWord:
     case kUhdNonSyncFrameWord:
+    case kUhdSyncFrameWord16LE:
+    case kUhdNonSyncFrameWord16LE:
         return StreamPacking::DtsUhd;
     default:
         return std::nullopt;

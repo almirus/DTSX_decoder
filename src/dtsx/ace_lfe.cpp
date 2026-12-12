@@ -188,11 +188,11 @@ AceLfeParseResult parse_ace_lfe_stream(
     std::size_t size,
     std::uint32_t channel_count,
     std::uint32_t frame_duration,
-    bool predictive_stream_set,
+    bool /*predictive_stream_set*/,
     AceLfeStreamData& stream) noexcept {
     stream = {};
     if (bytes == nullptr || size == 0U || channel_count == 0U
-        || channel_count > 32U || frame_duration == 0U
+        || channel_count > 4U || frame_duration == 0U
         || (frame_duration & 63U) != 0U
         || size > std::numeric_limits<std::uint32_t>::max()) {
         return AceLfeParseResult::Invalid;
@@ -201,7 +201,9 @@ AceLfeParseResult parse_ace_lfe_stream(
     const std::uint32_t decimated_count = frame_duration / 64U;
     stream.channels.reserve(channel_count);
     static constexpr std::uint32_t kResolutionTable[3] = {8U, 10U, 12U};
-    for (std::uint32_t index = 0U; index < channel_count; ++index) {
+    // ExtractLfeBits decodes one header/value plane. InvPrediction applies
+    // that same plane to each of the registered LFE channel histories.
+    {
         AceLfeChannelData channel;
         std::uint32_t code = 0U;
         if (!read_ace_uniform(source, 3U, code) || code >= 3U) {
@@ -215,9 +217,9 @@ AceLfeParseResult parse_ace_lfe_stream(
         if (channel.savings != 0U) {
             ++channel.savings;
             channel.mode = AceLfeMode::Predictive;
-            if (!predictive_stream_set
-                || channel.savings >= channel.resolution
-                ) {
+            // C5210 does not consume config[0]; prediction is signalled by
+            // savings alone, including stream-set reset access units.
+            if (channel.savings >= channel.resolution) {
                 return AceLfeParseResult::Invalid;
             }
             std::uint32_t predictor_code_0 = 0U;
@@ -258,7 +260,7 @@ AceLfeParseResult parse_ace_lfe_stream(
         } else {
             channel.mode = AceLfeMode::Synthetic;
         }
-        stream.channels.push_back(std::move(channel));
+        stream.channels.assign(channel_count, channel);
     }
     if (!source.valid() || source.bits_left() >= 8U) {
         return AceLfeParseResult::Invalid;
@@ -267,12 +269,13 @@ AceLfeParseResult parse_ace_lfe_stream(
     return AceLfeParseResult::Complete;
 }
 
-bool decode_ace_lfe_stream(
+bool decode_ace_lfe_stream_pcm24(
     const AceLfeStreamData& stream,
     std::uint32_t frame_duration,
     AceLfeDecoderState& state,
-    std::vector<std::vector<float>>& previous_pcm) noexcept {
-    if (stream.channels.empty() || frame_duration == 0U
+    std::vector<std::vector<std::int32_t>>& previous_pcm,
+    bool forced_off) noexcept {
+    if (stream.channels.empty() || stream.channels.size() > 4U || frame_duration == 0U
         || (frame_duration & 63U) != 0U) {
         return false;
     }
@@ -299,8 +302,13 @@ bool decode_ace_lfe_stream(
 
     previous_pcm.assign(
         stream.channels.size(),
-        std::vector<float>(frame_duration, 0.0F));
-    state.last_steps.assign(stream.channels.size(), 0);
+        std::vector<std::int32_t>(frame_duration, 0));
+    if (!forced_off) {
+        state.last_steps.assign(stream.channels.size(), 0);
+    } else {
+        state.last_steps.resize(stream.channels.size(), 0);
+    }
+    const std::uint32_t incoming_seed = state.random_state;
     for (std::size_t channel_index = 0U;
          channel_index < stream.channels.size();
          ++channel_index) {
@@ -308,8 +316,14 @@ bool decode_ace_lfe_stream(
         std::vector<std::int32_t>& history =
             state.previous_decimated[channel_index];
         const std::size_t current_offset = decimated_count + 7U;
-        const std::int32_t db_linear = db_to_linear_fixed(channel.dbnorm);
-        if (channel.mode == AceLfeMode::Predictive) {
+        const std::int32_t db_linear = forced_off ? 0 : db_to_linear_fixed(channel.dbnorm);
+        if (forced_off) {
+            // Windows C52E4..C5339 (Sony Lfe_Decode forced-off branch):
+            // clear only [decimated_count+7, 2*decimated_count+7).
+            // Interpolate still consumes and advances the preceding history.
+            std::fill_n(history.begin() + static_cast<std::ptrdiff_t>(current_offset),
+                decimated_count, 0);
+        } else if (channel.mode == AceLfeMode::Predictive) {
             if (channel.decimated_values.size() != decimated_count
                 || channel.resolution == 0U
                 || channel.resolution > 30U) {
@@ -337,7 +351,8 @@ bool decode_ace_lfe_stream(
                     + ((static_cast<std::int64_t>(step)
                         * channel.decimated_values[index] + 1LL) >> 1U)
                     + multiply_q29(feedback1, prior2);
-                history[position] = saturate_i32(value);
+                // CB20D/CB219 use 32-bit adds; history stores wrap, not clip.
+                history[position] = static_cast<std::int32_t>(static_cast<std::uint32_t>(value));
             }
         } else if (channel.mode == AceLfeMode::Absolute
                    || channel.mode == AceLfeMode::Reduced) {
@@ -354,12 +369,14 @@ bool decode_ace_lfe_stream(
                 saturate_i32(denominator), 27);
             state.last_steps[channel_index] = step;
             for (std::size_t index = 0U; index < decimated_count; ++index) {
-                history[current_offset + index] = saturate_i32(
+                history[current_offset + index] = static_cast<std::int32_t>(static_cast<std::uint32_t>(
                     (static_cast<std::int64_t>(step)
-                        * channel.decimated_values[index] + 1LL) >> 1U);
+                        * channel.decimated_values[index] + 1LL) >> 1U));
             }
         } else {
-        std::int32_t scale = ace_fixed_divide_native_impl(
+            // CB3D6 restores the by-value config seed before the next channel.
+            state.random_state = incoming_seed;
+            std::int32_t scale = ace_fixed_divide_native_impl(
                 2, 928786688, 3, db_linear, 23);
             state.last_steps[channel_index] = scale;
             if (channel.dbnorm == 63U) {
@@ -368,34 +385,54 @@ bool decode_ace_lfe_stream(
             for (std::size_t index = 0U; index < decimated_count; ++index) {
                 const std::int32_t noise = random_in_lfe_range(
                     state.random_state);
-                history[current_offset + index] = saturate_i32(
+                history[current_offset + index] = static_cast<std::int32_t>(static_cast<std::uint32_t>(
                     (static_cast<std::int64_t>(scale) * noise
-                        + 0x8000000LL) >> 28U);
+                        + 0x8000000LL) >> 28U));
             }
         }
 
         for (std::size_t block = 0U; block < decimated_count; ++block) {
             for (std::size_t phase = 0U; phase < 64U; ++phase) {
-                std::int64_t accumulator = 0;
+                // CAB70 sums rounded tap products with 32-bit ADD, then
+                // CAF4E saturates the doubled signed result. Preserve wrap
+                // before that final saturation even for extreme histories.
+                std::uint32_t accumulator = 0;
                 for (std::size_t tap = 0U; tap < 16U; ++tap) {
                     const std::size_t sample_index = block + 15U - tap;
                     const std::size_t coefficient_index = phase + tap * 64U;
-                    accumulator +=
+                    accumulator += static_cast<std::uint32_t>(
                         (static_cast<std::int64_t>(history[sample_index])
                             * kAceLfeInterpolationFilterQ30[coefficient_index]
-                            + 0x20000000LL) >> 30U;
+                            + 0x20000000LL) >> 30U);
                 }
                 const std::int32_t interpolated = saturate_i32(
-                    accumulator * 2LL);
+                    static_cast<std::int64_t>(static_cast<std::int32_t>(accumulator)) * 2LL);
                 previous_pcm[channel_index][block * 64U + phase] =
-                    static_cast<float>(to_q24(interpolated))
-                    / 8388608.0F;
+                    to_q24(interpolated);
             }
         }
         std::copy_n(
             history.begin() + static_cast<std::ptrdiff_t>(decimated_count),
             decimated_count + 15U,
             history.begin());
+    }
+    return true;
+}
+
+bool decode_ace_lfe_stream(
+    const AceLfeStreamData& stream,
+    std::uint32_t frame_duration,
+    AceLfeDecoderState& state,
+    std::vector<std::vector<float>>& previous_pcm,
+    bool forced_off) noexcept {
+    std::vector<std::vector<std::int32_t>> integer_pcm;
+    if (!decode_ace_lfe_stream_pcm24(stream, frame_duration, state,
+            integer_pcm, forced_off)) return false;
+    previous_pcm.resize(integer_pcm.size());
+    for (std::size_t c = 0; c < integer_pcm.size(); ++c) {
+        previous_pcm[c].resize(integer_pcm[c].size());
+        for (std::size_t i = 0; i < integer_pcm[c].size(); ++i)
+            previous_pcm[c][i] = static_cast<float>(integer_pcm[c][i]) / 8388608.0F;
     }
     return true;
 }

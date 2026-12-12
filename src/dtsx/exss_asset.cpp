@@ -335,39 +335,23 @@ bool unpack_exss_asset_summary(bitstream::Cursor& source,
             && bits_available(exss.size_field_bits)) {
             asset.xll_metadata_offset =
                 source.extract_unsigned(exss.size_field_bits);
-            if (asset.xll_metadata_present && bits_available(4U)) {
-                const std::uint32_t count =
-                    source.extract_unsigned(4U) + 1U;
-                if (bits_available(8U * count)) {
-                    asset.xll_metadata_chunk_sizes.resize(count);
-                    for (std::uint8_t& size :
-                         asset.xll_metadata_chunk_sizes) {
-                        size = static_cast<std::uint8_t>(
-                            source.extract_unsigned(8U));
-                    }
-                }
+            // 7F521..7F580: both counts precede either byte array.
+            const std::uint32_t metadata_count = asset.xll_metadata_present
+                ? source.extract_unsigned(4U) + 1U : 0U;
+            const std::uint32_t associated_count = asset.xll_object_metadata_present
+                ? source.extract_unsigned(4U) + 1U : 0U;
+            asset.xll_metadata_chunk_sizes.resize(metadata_count);
+            for (auto& size : asset.xll_metadata_chunk_sizes) {
+                size = static_cast<std::uint8_t>(source.extract_unsigned(8U));
             }
-            if (asset.xll_object_metadata_present
-                && bits_available(4U)) {
-                const std::uint32_t count =
-                    source.extract_unsigned(4U) + 1U;
-                asset.xll_associated_chunk_types.resize(count);
-                for (std::uint8_t& size :
-                     asset.xll_associated_chunk_types) {
-                    if (bits_available(8U)) {
-                        size = static_cast<std::uint8_t>(
-                            source.extract_unsigned(8U));
-                    }
-                }
-                asset.xll_associated_chunk_extents.resize(count);
-                asset.xll_object_sizes_bit_offset = bits_consumed();
-                for (std::uint16_t& samples :
-                     asset.xll_associated_chunk_extents) {
-                    if (source.remaining_bits() >= 15U) {
-                        samples = static_cast<std::uint16_t>(
-                            source.extract_unsigned(15U) + 1U);
-                    }
-                }
+            asset.xll_associated_chunk_types.resize(associated_count);
+            for (auto& type : asset.xll_associated_chunk_types) {
+                type = static_cast<std::uint8_t>(source.extract_unsigned(8U));
+            }
+            asset.xll_associated_chunk_extents.resize(associated_count);
+            asset.xll_object_sizes_bit_offset = bits_consumed();
+            for (auto& extent : asset.xll_associated_chunk_extents) {
+                extent = static_cast<std::uint16_t>(source.extract_unsigned(15U) + 1U);
             }
         }
     }

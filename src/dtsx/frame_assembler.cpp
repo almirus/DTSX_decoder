@@ -28,9 +28,7 @@ bool is_uhd(StreamPacking packing) noexcept {
 
 } // namespace
 
-FrameAssembler::FrameAssembler(SyncAlignment alignment) : scanner_(alignment) {
-    bytes_.reserve(kNativeCaptureCapacity);
-}
+FrameAssembler::FrameAssembler(SyncAlignment alignment) : scanner_(alignment) {}
 
 std::optional<ElementaryFrame> FrameAssembler::push(std::uint8_t byte) {
     ++stream_bytes_seen_;
@@ -43,10 +41,18 @@ std::optional<ElementaryFrame> FrameAssembler::push(std::uint8_t byte) {
     }
 
     bytes_.push_back(byte);
-    if (expected_size_ == 0U && header_complete()
-        && !set_frame_size_from_header()) {
-        clear_capture();
-        return std::nullopt;
+    if (uhd_swap_pairs_) {
+        if ((bytes_.size() & 1U) != 0U) {
+            return std::nullopt;
+        }
+        std::iter_swap(bytes_.end() - 2, bytes_.end() - 1);
+    }
+    if (expected_size_ == 0U && header_complete()) {
+        if (!set_frame_size_from_header()) {
+            clear_capture();
+            return std::nullopt;
+        }
+        bytes_.reserve(expected_size_ + (uhd_swap_pairs_ ? expected_size_ & 1U : 0U));
     }
     if (expected_size_ == 0U || bytes_.size() < expected_size_) {
         return std::nullopt;
@@ -55,6 +61,8 @@ std::optional<ElementaryFrame> FrameAssembler::push(std::uint8_t byte) {
     ElementaryFrame result;
     result.packing = *packing_;
     result.stream_offset = frame_offset_;
+    // The final little-endian word can contain one byte of padding.
+    bytes_.resize(expected_size_);
     result.bytes = std::move(bytes_);
     clear_capture();
     return result;
@@ -74,6 +82,8 @@ void FrameAssembler::clear_capture() noexcept {
     packing_.reset();
     frame_offset_ = 0;
     expected_size_ = 0;
+    uhd_header_min_size_ = 5U;
+    uhd_swap_pairs_ = false;
     bytes_.clear();
 }
 
@@ -82,7 +92,7 @@ bool FrameAssembler::header_complete() const noexcept {
         return false;
     }
     const std::size_t header_size = is_uhd(*packing_)
-        ? 5U
+        ? uhd_header_min_size_
         : is_extension(*packing_)
         ? 12U
         : (is_14bit_core(*packing_) ? 10U : 8U);
@@ -98,6 +108,9 @@ bool FrameAssembler::set_frame_size_from_header() noexcept {
         const UhdHeaderParseResult result =
             parse_uhd_frame_header(bytes_, uhd_state_, header);
         if (result == UhdHeaderParseResult::NeedMoreData) {
+            if (header.ftoc_size != 0U) {
+                uhd_header_min_size_ = header.ftoc_size;
+            }
             return true;
         }
         if (result != UhdHeaderParseResult::Complete) {
@@ -137,11 +150,18 @@ void FrameAssembler::start_frame(const SyncMatch& match) {
     packing_ = match.packing;
     frame_offset_ = stream_bytes_seen_ - 4U;
     expected_size_ = 0;
-    bytes_.clear();
-    bytes_.push_back(static_cast<std::uint8_t>(match.sync_word >> 24U));
-    bytes_.push_back(static_cast<std::uint8_t>(match.sync_word >> 16U));
-    bytes_.push_back(static_cast<std::uint8_t>(match.sync_word >> 8U));
-    bytes_.push_back(static_cast<std::uint8_t>(match.sync_word));
+    uhd_swap_pairs_ = match.sync_word == kUhdSyncFrameWord16LE
+        || match.sync_word == kUhdNonSyncFrameWord16LE;
+    const std::uint32_t word = match.sync_word == kUhdSyncFrameWord16LE
+        ? kUhdSyncFrameWord
+        : match.sync_word == kUhdNonSyncFrameWord16LE
+        ? kUhdNonSyncFrameWord
+        : match.sync_word;
+    bytes_.assign({
+        static_cast<std::uint8_t>(word >> 24U),
+        static_cast<std::uint8_t>(word >> 16U),
+        static_cast<std::uint8_t>(word >> 8U),
+        static_cast<std::uint8_t>(word)});
 }
 
 } // namespace dtsx

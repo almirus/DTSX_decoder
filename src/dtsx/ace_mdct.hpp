@@ -51,6 +51,51 @@ private:
     std::size_t previous_transform_size_ = 1024U;
 };
 
+// Active Windows CF730 lifting overlap: Q28 samples, Q30 coefficients,
+// individually rounded products and wrapping 32-bit additions. Only the
+// first overlap_size/2 words of each plane are touched. Zero skips overlap
+// (the first block after the native previous-size reset).
+[[nodiscard]] bool ace_mdct_overlap_q28(
+    std::int32_t* block,
+    std::int32_t* history,
+    std::size_t overlap_size) noexcept;
+
+// C9B60 frame handoff after its transforms have populated the 1024-word
+// scratch. First block uses min(current, previous); subsequent blocks use
+// the preceding scratch block's second half. Emits the persistent plane
+// AFTER its tail overlap, then replaces it with the new scratch.
+// This integer state must be separate from the float/legacy Q31 path.
+[[nodiscard]] bool ace_mdct_overlap_frame_q28(
+    AceMdctHistoryBank& history,
+    std::size_t channel,
+    std::vector<std::int32_t>& transformed,
+    std::size_t transform_size,
+    std::size_t previous_transform_size) noexcept;
+
+// C9C7F -> D15B0 scales the integer spectral plane before short-block
+// gathering. This accepts the already decoded native integer spectrum;
+// it does not project approximate floating coefficients into Q28.
+[[nodiscard]] bool ace_mdct_scale_spectrum_q28(
+    std::vector<std::int32_t>& spectrum,
+    std::size_t transform_size) noexcept;
+
+// Windows CF840 = CF8D0 (D0C30 permutation + Walsh), CEF70 Q31
+// lifting rotations, reversal of the active prefix. The complete workspace
+// is 1024 words; exponent selects 128/256/512/1024 active samples.
+[[nodiscard]] bool ace_mdct_transform_q28(
+    std::vector<std::int32_t>& workspace,
+    std::uint32_t exponent) noexcept;
+
+// Complete C9B60 channel path from native packed integer spectral input.
+// Scales before gathering, transforms every short block, overlaps and emits
+// the delayed persistent plane. Pass the same previous size to all channels.
+[[nodiscard]] bool ace_mdct_inverse_frame_q28(
+    AceMdctHistoryBank& history,
+    std::size_t channel,
+    std::vector<std::int32_t>& spectrum,
+    std::size_t transform_size,
+    std::size_t previous_transform_size) noexcept;
+
 [[nodiscard]] bool ace_mdct_window_coefficients(
     AceMdctWindowSize size,
     std::vector<std::int32_t>& coefficients) noexcept;
@@ -140,8 +185,8 @@ private:
 // Sony x64/ARM64 float DTS_ACE_MDCT_TRANSFORM on the 1024-bin Inverse_Process
 // workspace: BitreversalPermutation + Walsh (add/sub) + BackwardRotate with
 // LTWIDLE/UTWIDLE as IEEE floats (Q31 tables / 2^31) + ReverseOrdering of
-// the active prefix.  Kept behind DTSX_P2_NATIVE_MDCT_F32 until the
-// Kinsetsu differential meets DCT-IV; not the Q31 candidate.
+// the active prefix. Equals sqrt(2) * reverse(DCT-IV). Used by internal
+// float synthesis; final PCM remains behind the DLL differential gate.
 [[nodiscard]] bool ace_mdct_native_transform_f32(
     std::vector<float>& values,
     std::uint32_t exponent) noexcept;
@@ -151,7 +196,7 @@ private:
 [[nodiscard]] float ace_inverse_sqrt_window(
     std::size_t transform_size) noexcept;
 
-// Final native DTSAceStreamDecoder_Process PCM scale (`0x3A800000`,
+// Final native DTSAceStreamDecoder_Process PCM scale (`0x38000000`,
 // 1/32768), applied after LTS/de-emphasis in the native pipeline.
 void ace_apply_native_pcm_scale(std::vector<float>& samples) noexcept;
 
@@ -202,6 +247,17 @@ void ace_sat_left_shift_native(
     float* history,
     const float* window,
     std::size_t overlap_size) noexcept;
+
+// Sony Inverse_Process frame history: overlap each transformed block and
+// emit the previous 1024-sample plane before replacing it with scratch.
+// Off frames must also run this stage with zero spectral transforms.
+// Pass the same previous size to every channel of a frame.
+[[nodiscard]] bool ace_mdct_overlap_frame_f32(
+    AceMdctHistoryBank& history,
+    std::size_t channel,
+    std::vector<float>& samples,
+    std::size_t transform_size,
+    std::size_t previous_transform_size) noexcept;
 
 // Native transition form: `overlap_size` may be smaller than the current
 // transform buffer on the first short-to-long block.

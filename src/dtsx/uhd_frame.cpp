@@ -1,4 +1,5 @@
 #include "dtsx/uhd_frame.hpp"
+#include "dtsx/p2_object_store.hpp"
 #include "dtsx/speaker_mask.hpp"
 
 #include <algorithm>
@@ -373,59 +374,31 @@ bool read_chunk_navigation(
     return true;
 }
 
-bool read_pbr_smoothing(
+bool skip_reserved_and_align(
     ByteBitReader& source,
-    bool sync_frame,
+    std::uint32_t ftoc_size,
+    bool crc_required,
     UhdFrameParserState& state) noexcept {
-    std::uint32_t value = 0U;
-    if (sync_frame) {
-        if (!source.read(1U, value)) {
-            return false;
-        }
-        state.pbr_smoothing_enabled = value != 0U;
-    }
-    if (!state.pbr_smoothing_enabled) {
-        return true;
-    }
-    if (!source.read(2U, value)) {
-        return false;
-    }
-    const std::uint32_t payload_bits = 9U + 3U * value;
-    if (!source.skip(payload_bits)
-        || !source.read(1U, value)) {
-        return false;
-    }
-    if (value != 0U
-        && (!source.skip(2U + 8U)
-            || !source.skip(payload_bits - 2U))) {
-        return false;
-    }
-    return true;
+    // Windows26760 / Homatic dtsx2FTOC_SkipReservedandAlignFields:
+    // trailing FTOC bits are opaque padding, bounded to256bits excluding CRC.
+    // Interpreting the first padding/CRC bit as a persistent PBR flag makes
+    // following non-sync frames consume fields that native never reads.
+    const auto end=static_cast<std::size_t>(ftoc_size)*8U;
+    const auto crc_bits=crc_required?16U:0U;
+    if(end<crc_bits||source.position()>end-crc_bits
+        ||end-crc_bits-source.position()>256U)return false;
+    state.pbr_smoothing_enabled=false;
+    return source.skip(end-source.position());
 }
 
+// Native dtsx2GetNumSpeakersInLayout: sums the 20-entry physical speaker-count
+// table (RVA 0xC094C in the reference build) over the layout mask.  The table is
+// the same one DTSX2_SPKRACTNUMCH_TABLE uses, so it must not be duplicated
+// here: the previous local copy had a wrong increment for bit 1 (1 instead of
+// 2), which the RE-object differential harness caught.
 std::uint32_t native_layout_speaker_count(
     const std::uint32_t mask) noexcept {
-    if (mask == 0U) {
-        return 0U;
-    }
-    std::uint32_t count = (mask & 3U);
-    if ((mask & 4U) != 0U) count += 2U;
-    count += ((mask >> 3U) & 1U) + ((mask >> 4U) & 1U);
-    if ((mask & 0x20U) != 0U) count += 2U;
-    if ((mask & 0x40U) != 0U) count += 2U;
-    count += ((mask >> 7U) & 1U) + ((mask >> 8U) & 1U);
-    if ((mask & 0x200U) != 0U) count += 2U;
-    if ((mask & 0x400U) != 0U) count += 2U;
-    if ((mask & 0x800U) != 0U) count += 2U;
-    count += (mask >> 12U) & 1U;
-    if ((mask & 0x2000U) != 0U) count += 2U;
-    count += (mask >> 14U) & 1U;
-    if ((mask & 0x8000U) != 0U) count += 2U;
-    count += (mask >> 16U) & 1U;
-    if ((mask & 0x20000U) != 0U) count += 2U;
-    if ((mask & 0x40000U) != 0U) count += 2U;
-    if ((mask & 0x80000U) != 0U) count += 2U;
-    return count;
+    return dtsx::speaker_count_from_activity_mask(mask);
 }
 
 bool read_native_varlen_17(
@@ -444,79 +417,86 @@ bool parse_re_object_metadata(
     std::uint32_t reference_layout,
     std::uint32_t selected_speaker_count,
     UhdFrameHeader& header) noexcept {
-    // dtsx2ExtractREObjectMD, Sony/homatic implementation.  This parser only
-    // records the representation's layout/value tuples; presentation and
-    // interactive controls remain outside the P2 audio-bus scope.
-    std::uint32_t value = 0U;
-    if (!initial && (!source.read(1U, value) || value == 0U)) {
-        return true;
-    }
-    if (reference_layout != 0U && !source.skip(1U)) {
+    // dtsx2ExtractREObjectMD (native sub_10025290 in the 32-bit decompile,
+// RVA 0x259E0 in the shipped 64-bit decoder; verified differentially by
+// tools/regression/p2_re_object_native.cpp).  This parser only records the
+// representation's layout/value tuples; presentation and interactive controls
+// remain outside the P2 audio-bus scope.
+//
+// Native order per representation entry is strictly:
+//   read update flag -> read variable 17-bit layout -> read selector ->
+//   update the best candidate -> read this candidate's OWN speaker sets.
+// The speaker-set width is the current candidate's speaker count, not the
+// selected candidate's, and the sets are read inside the candidate loop.
+std::uint32_t value = 0U;
+if (!initial && (!source.read(1U, value) || value == 0U)) {
+    return true;
+}
+if (reference_layout != 0U && !source.skip(1U)) {
+    return false;
+}
+if (!source.read(2U, value)) {
+    return false;
+}
+const std::uint32_t layout_count = value + 1U;
+if (layout_count > 4U) {
+    return false;
+}
+UhdFrameHeader::ThreeDObjectMetadata record;
+record.object_id = object_id;
+// Native tracks whether the retained candidate qualified as compatible
+// (`v20`), which is not the same as "a candidate was retained": an
+// incompatible candidate with the largest speaker count is kept until a
+// compatible one appears, and a compatible candidate then wins outright.
+bool best_compatible = false;
+std::uint32_t best_speakers = 0U;
+std::uint32_t best_layout = 0U;
+for (std::uint32_t index = 0U; index < layout_count; ++index) {
+    std::uint32_t update_flag = 0U;
+    std::uint32_t layout = 0U;
+    std::uint32_t selector = 0U;
+    if (!source.read(1U, update_flag)
+        || !read_native_varlen_17(source, layout)
+        || !source.read(1U, selector)) {
         return false;
     }
-    if (!source.read(2U, value)) {
-        return false;
-    }
-    const std::uint32_t layout_count = value + 1U;
-    if (layout_count > 4U) {
-        return false;
-    }
-    struct Candidate final {
-        bool selected = false;
-        std::uint32_t layout = 0U;
-        std::uint32_t speakers = 0U;
-    };
-    Candidate best{};
-    std::uint32_t selected_channel_mask_flag = 0U;
-    for (std::uint32_t index = 0U; index < layout_count; ++index) {
-        std::uint32_t channel_mask_flag = 0U;
-        std::uint32_t layout = 0U;
-        if (!source.read(1U, channel_mask_flag)
-            || !read_native_varlen_17(source, layout)
-            || !source.read(1U, value)) {
-            return false;
+    const std::uint32_t speakers = native_layout_speaker_count(layout);
+    const bool compatible = selector != 0U
+        ? (layout & ~selected_layout) == 0U
+        : layout == selected_layout;
+    bool take = false;
+    bool size_test = false;
+    if (compatible) {
+        if (!best_compatible) {
+            take = true;
+        } else {
+            size_test = true;
         }
-        selected_channel_mask_flag = channel_mask_flag;
-        const std::uint32_t speakers = native_layout_speaker_count(layout);
-        const bool compatible = value != 0U
-            ? (layout & ~selected_layout) == 0U
-            : layout == selected_layout;
-        // Native selection prefers a compatible layout, but before one is
-        // found it retains the candidate with the largest speaker count.
-        // This is the `v15`/`*a1 >= NumSpeakersInLayout` branch in
-        // dtsx2ExtractREObjectMD, not a simple first-match search.
-        if ((compatible && !best.selected)
-            || (compatible && best.selected
-                && best.layout != selected_layout
-                && best.speakers < speakers)
-            || (!compatible && !best.selected
-                && best.speakers < speakers)) {
-            best = {true, layout, speakers};
-        }
-        (void)channel_mask_flag;
+    } else if (!best_compatible) {
+        size_test = true;
     }
-    UhdFrameHeader::ThreeDObjectMetadata record;
-    record.object_id = object_id;
-    record.layout_mask = best.selected ? best.layout : 0U;
-    const std::uint32_t speaker_count = best.selected
-        ? best.speakers : selected_speaker_count;
-    for (std::uint32_t layout_index = 0U;
-         layout_index < selected_speaker_count;
-         ++layout_index) {
-        if (speaker_count == 0U) {
-            break;
-        }
+    if (size_test && speakers > best_speakers) {
+        take = true;
+    }
+    if (take) {
+        best_compatible = compatible;
+        best_speakers = speakers;
+        best_layout = layout;
+    }
+    for (std::uint32_t set = 0U;
+         set < selected_speaker_count;
+         ++set) {
         std::uint32_t speaker_mask = 0U;
-        if (!source.read(speaker_count, speaker_mask)) {
+        if (!source.read(speakers, speaker_mask)) {
             return false;
         }
-        for (std::uint32_t speaker = 0U; speaker < speaker_count; ++speaker) {
+        for (std::uint32_t speaker = 0U; speaker < speakers; ++speaker) {
             if ((speaker_mask & (1U << speaker)) == 0U) {
                 continue;
             }
             // `Bits` in the native function selects the optional per-speaker
             // update flag: tcl/homatic read one extra bit only when it is set.
-            if ((selected_channel_mask_flag != 0U && !source.read(1U, value))
+            if ((update_flag != 0U && !source.read(1U, value))
                 || !source.read(6U, value)
                 || value > 60U) {
                 return false;
@@ -524,8 +504,11 @@ bool parse_re_object_metadata(
             record.speaker_indices.push_back(value);
         }
     }
-    header.three_d_object_metadata.push_back(std::move(record));
-    return true;
+}
+record.layout_mask = best_layout;
+record.speaker_count = best_speakers;
+header.three_d_object_metadata.push_back(std::move(record));
+return true;
 }
 
 void parse_mde_object_list(
@@ -609,11 +592,10 @@ void parse_mde_object_list(
         return;
     }
     for (const std::uint32_t object_id : header.metadata_object_ids) {
-        // Native dtsx2ExtractMetadataForObjects resets the transient object
-        // record and calls dtsx2ExtractObjectMetadata with a3=1 for every
-        // ObjectID on every metadata frame.  There is no persistent
-        // ObjStaticFlag bit in this dispatch; skipping IDs after the first
-        // frame would leave dynamic metadata unread and shift the cursor.
+        // Generic non-full-mix UHD probe grammar. This is not P2's 257E0
+        // channel-object syntax, which has neither this active-bit prefix nor
+        // the chunk/navigation fields below. Native P2 full-mix records are
+        // decoded separately by parse_p2_channel_object_metadata.
         // Table 7-22 has ObjActiveFlag before ObjRepresTypeIndex for every
         // object except reserved ID 256. Native consumes this bit even when
         // the object is inactive.
@@ -627,18 +609,23 @@ void parse_mde_object_list(
             return;
         }
         if (representation > 3U) {
-            // Homatic's dtsx2ExtractObjectMetadata dispatches representation
-            // types 4/5 to dtsx2ExtractREObjectMD.  That branch has a
-            // different bit grammar and does not contain ObjAudioChunkIndex
-            // or ObjNaviWithinACIndex.  Do not consume it as a channel-mask
-            // record: doing so shifts the cursor and fabricates associations.
+            // Generic 3D representations have no chunk/navigation prefix.
+            // P2's channel-object decoder instead rejects representation>3;
+            // its RE updates are selected by a separate flag after layout.
             header.has_3d_object_metadata = true;
+            // Native dtsx2ExtractMetadataForObjects derives the RE arguments
+            // from the object's channel mask through the inlined
+            // dtsx2GetumFulBWWaveFormsInObj; the LFE bits must be removed from
+            // the selection mask and the speaker-row width comes from the mask
+            // without the primary LFE bit only.
+            const dtsx::p2_mde::P2FullBandwidthWaveforms waveforms =
+                dtsx::p2_mde::full_bandwidth_waveforms(
+                    header.speaker_activity_mask, 0U);
             if (!parse_re_object_metadata(
                     source, object_id, true,
-                    header.speaker_activity_mask,
-                    header.speaker_activity_mask,
-                    native_layout_speaker_count(
-                        header.speaker_activity_mask),
+                    waveforms.selected_layout,
+                    waveforms.reference_layout,
+                    waveforms.speaker_rows,
                     header)) {
                 header.three_d_object_metadata.clear();
                 header.metadata_object_associations.clear();
@@ -727,11 +714,9 @@ void parse_mde_object_list(
             channel_layout_index, channel_activity_mask,
             speaker_count_from_activity_mask(channel_activity_mask),
             channel_activity_mask,
-            // dtsx2ExtractObjectMetadata initializes native object state
-            // field [7] to 7 only for reserved ObjectID 256; ordinary object
-            // records retain zero.  This is the first ACEW registration
-            // descriptor word and must not be synthesized from the layout.
-            {object_id == 256U ? 7U : 0U,
+            // A type value of7 is not a streamset ID. P2's reserved object
+            // uses streamset0; generic probe routing is not native proof.
+            {0U,
              speaker_count_from_activity_mask(channel_activity_mask),
              channel_activity_mask}});
     }
@@ -739,125 +724,52 @@ void parse_mde_object_list(
 
 } // namespace
 
-bool parse_uhd_full_mix_metadata(
-    const std::vector<std::uint8_t>& frame,
+namespace {
+using FullMixMetadataState = P2FullMixMetadataState<UhdFrameHeader::StaticLndMetadata>;
+
+bool unpack_full_mix_metadata(const std::vector<std::uint8_t>& frame,
+    UhdFrameHeader& header, FullMixMetadataState& metadata) noexcept {
+    if (!header.full_channel_based_mix || header.metadata_chunks.size() > 1U) return false;
+    P2MetadataChunkUpdate updates;
+    for (const auto& chunk : header.metadata_chunks) {
+        if (chunk.size < 2U || chunk.offset > frame.size()
+            || chunk.size > frame.size() - chunk.offset) return false;
+        ByteBitReader source(frame, (static_cast<std::size_t>(chunk.offset) + chunk.size) * 8U);
+        if (!source.skip(static_cast<std::size_t>(chunk.offset) * 8U)) return false;
+        P2MetadataChunkUpdate update;
+        // Default P2 selects presentation0. Full-mix FTOC has one selectable
+        // presentation; other chunk presentation IDs must not replace it.
+        if (metadata.unpack(source, chunk.size, header.sync_frame,
+                header.frame_duration, 1U, 1U, 0U, update) < 0) return false;
+        updates.object_updated = updates.object_updated || update.object_updated;
+        updates.lnd_updated = updates.lnd_updated || update.lnd_updated;
+    }
+    const auto* object = metadata.objects.selected();
+    if (object && object->activity_mask == 0U) return false;
+    header.has_full_mix_object_metadata = object != nullptr;
+    header.full_mix_object_metadata_updated = updates.object_updated;
+    header.metadata_audio_presentation_index = 0U;
+    if (object) {
+        header.channel_layout_index = object->layout_index;
+        header.speaker_activity_mask = object->activity_mask;
+        header.type1_certified_content = object->type1_certified;
+        header.full_mix_object_metadata = *object;
+    }
+    header.static_lnd_metadata_updated = updates.lnd_updated;
+    header.has_static_lnd_metadata = metadata.lnd_valid;
+    if (metadata.lnd_valid) header.static_lnd_metadata = metadata.lnd;
+    return true;
+}
+} // namespace
+
+bool parse_uhd_full_mix_metadata(const std::vector<std::uint8_t>& frame,
     UhdFrameHeader& header) noexcept {
-    if (!header.full_channel_based_mix
-        || header.metadata_chunks.size() != 1U) {
-        return false;
-    }
-    const UhdChunk& chunk = header.metadata_chunks.front();
-    if (chunk.size < 2U
-        || chunk.offset > frame.size()
-        || chunk.size > frame.size() - chunk.offset) {
-        return false;
-    }
-
-    ByteBitReader source(
-        frame,
-        static_cast<std::size_t>(chunk.offset + chunk.size) * 8U);
-    if (!source.skip(static_cast<std::size_t>(chunk.offset) * 8U)) {
-        return false;
-    }
-    std::uint32_t value = 0U;
-    if (!source.read(8U, value) || value != 0x01U) {
-        return false;
-    }
-
-    if (!read_variable_length(
-            source,
-            std::array<std::uint8_t, 4>{0U, 2U, 4U, 4U},
-            value)) {
-        return false;
-    }
-    for (std::uint32_t index = 0U; index < 4U; ++index) {
-        if (!source.read(1U, value)) {
-            return false;
-        }
-        if (value != 0U && !source.skip(5U)) {
-            return false;
-        }
-    }
-
-    if (!source.read(1U, value)) {
-        return false;
-    }
-    if (value != 0U) {
-        if (!source.skip(8U)) {
-            return false;
-        }
-        for (std::uint32_t index = 0U; index < 3U; ++index) {
-            if (!source.read(1U, value)) {
-                return false;
-            }
-            if (value != 0U) {
-                if (!source.read(4U, value)) {
-                    return false;
-                }
-                if (value == 15U && !source.skip(15U)) {
-                    return false;
-                }
-            }
-            if (!source.read(1U, value)) {
-                return false;
-            }
-            if (value != 0U && !source.skip(36U)) {
-                return false;
-            }
-        }
-    }
-
-    std::uint32_t representation = 0U;
-    if (!source.read(3U, representation) || representation >= 4U) {
-        return false;
-    }
-    std::uint32_t mask_index = 1U;
-    if (representation != 3U
-        && !source.read(4U, mask_index)) {
-        return false;
-    }
-    header.channel_layout_index = mask_index;
-    // tcl_lib_dtsX.so.c: dword_DA104 (DTSXP2 layout index table), including
-    // private 5.1.4/IMAX masks 0x802f and 0x843.
-    static constexpr std::array<std::uint32_t, 14> kLayoutMasks = {
-        0x00000001U,
-        0x00000002U,
-        0x00000006U,
-        0x0000000FU,
-        0x0000001FU,
-        0x0000084BU,
-        0x0000002FU,
-        0x0000802FU,
-        0x000088ABU,
-        0x0000886BU,
-        0x0003FBFBU,
-        0x00000003U,
-        0x00000007U,
-        0x00000843U,
-    };
-    if (mask_index < kLayoutMasks.size()) {
-        header.speaker_activity_mask = kLayoutMasks[mask_index];
-    } else if (mask_index == 14U) {
-        if (!source.read(16U, header.speaker_activity_mask)) {
-            return false;
-        }
-    } else if (mask_index == 15U) {
-        if (!source.read(32U, header.speaker_activity_mask)) {
-            return false;
-        }
-    } else {
-        return false;
-    }
-    // DTS-UHD Profile 2 T1 certified content. MediaInfoLib's
-    // File_DtsUhd::ExtractObjectInfo applies the same Table 7-21 rule:
-    // an explicitly coded 16-bit layout (index 14) with one of the three
-    // certified channel activity masks identifies IMAX Enhanced content.
-    header.type1_certified_content =
-        mask_index == 14U
-        && (header.speaker_activity_mask == 0x0000000FU
-            || header.speaker_activity_mask == 0x0000002FU
-            || header.speaker_activity_mask == 0x0000802FU);
-    return source.valid() && header.speaker_activity_mask != 0U;
+    if (!header.sync_frame || !header.full_channel_based_mix
+        || header.metadata_chunks.size() != 1U) return false;
+    FullMixMetadataState metadata;
+    metadata.lnd = header.static_lnd_metadata;
+    metadata.lnd_valid = header.has_static_lnd_metadata;
+    return unpack_full_mix_metadata(frame, header, metadata);
 }
 
 UhdHeaderParseResult parse_uhd_frame_header(
@@ -995,8 +907,8 @@ UhdHeaderParseResult parse_uhd_frame_header(
             next_state,
             header,
             payload_size)
-        || !read_pbr_smoothing(
-            source, header.sync_frame, next_state)) {
+        || !skip_reserved_and_align(source,header.ftoc_size,
+            !header.full_channel_based_mix||header.sync_frame,next_state)) {
         return UhdHeaderParseResult::Invalid;
     }
 
@@ -1049,6 +961,29 @@ UhdHeaderParseResult parse_uhd_frame_header(
         if (!chunk_present) {
             header.unresolved_object_audio_chunk_indices.push_back(
                 association.audio_chunk_index);
+        }
+    }
+    // FTOC-only reads cannot advance MDE. On assembled frames the native
+    // MDChunk state owns both the effective object and retained LnD fields.
+    if (header.full_channel_based_mix && header.frame_size <= bytes.size()) {
+        auto metadata = next_state.full_mix_metadata;
+        if (!unpack_full_mix_metadata(bytes, header, metadata)) {
+            header.full_mix_object_metadata_parse_failed = true;
+        } else {
+            next_state.full_mix_metadata = std::move(metadata);
+            constexpr unsigned presentation = 0U;
+            next_state.full_mix_presentation = presentation;
+            if (header.has_full_mix_object_metadata) {
+                next_state.full_mix_layouts[presentation] = {
+                    header.channel_layout_index, header.speaker_activity_mask,
+                    header.type1_certified_content};
+                next_state.full_mix_objects[presentation] = header.full_mix_object_metadata;
+                next_state.full_mix_object_valid[presentation] = true;
+            }
+            if (header.has_static_lnd_metadata) {
+                next_state.static_lnd_metadata[presentation] = header.static_lnd_metadata;
+                next_state.static_lnd_metadata_valid[presentation] = true;
+            }
         }
     }
     state = std::move(next_state);

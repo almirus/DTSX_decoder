@@ -4,6 +4,9 @@
 #include "dtsx/speaker_mask.hpp"
 #include "render/object_gain.hpp"
 #include "render/object_mixer.hpp"
+#include "io/p2_object_render_packet.hpp"
+#include "io/p2_object_selection.hpp"
+#include "io/p2_object_waveform_setup.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +18,20 @@
 
 namespace dtsx_decode {
 namespace {
+
+bool bound_f1_objects(const DecodedObjectAudioFrame& frame) {
+    return std::all_of(frame.objects.begin(), frame.objects.end(), [](const auto& object) {
+        return object.presentation && object.object_id_available && object.waveform_id_available;
+    });
+}
+
+dtsx::ObjectPresentationContext object_presentation_context(
+    const DecodedObjectAudioFrame& frame, const dtsx::ObjectMetadataBlock& object) {
+    return object.presentation.value_or(dtsx::ObjectPresentationContext{
+        frame.metadata_speaker_activity_mask, frame.metadata_speaker_activity_mask,
+        frame.presentation_gain_code, frame.alternative_presentation_gain_code,
+        frame.alternative_presentation_gain_present});
+}
 
 std::int32_t wrapping_gain_add(
     std::int32_t left,
@@ -208,18 +225,20 @@ void calculate_explicit_destination_gains(
     std::int32_t presentation_gain_q23,
     std::vector<std::vector<std::int32_t>>& coherent_waveform_gains,
     std::vector<std::vector<std::int32_t>>&
-        noncoherent_waveform_gains) {
+        noncoherent_waveform_gains,
+    const std::vector<std::uint32_t>* matrix_speakers = nullptr) {
     const std::uint8_t mode = object.preamble.metadata_mode;
+    const auto destinations = matrix_speakers ? matrix_speakers->size() : layout.channels.size();
     for (std::size_t waveform = 0U;
          waveform < coherent_waveform_gains.size();
          ++waveform) {
         for (std::size_t destination = 0U;
-             destination < layout.channels.size();
+             destination < destinations;
              ++destination) {
             const std::size_t metadata_index =
                 metadata_speaker_index(
-                    layout_channel_speaker_mask(
-                        layout.channels[destination]),
+                    matrix_speakers ? (*matrix_speakers)[destination]
+                        : layout_channel_speaker_mask(layout.channels[destination]),
                     metadata_speakers);
             if (metadata_index == metadata_speakers.size()) {
                 continue;
@@ -428,35 +447,146 @@ ObjectAudioRenderer::ObjectAudioRenderer(
     bool verbose)
     : layout_(layout), panner_(layout), verbose_(verbose) {}
 
+bool ObjectAudioRenderer::render_bound_objects(const DecodedObjectAudioFrame& frame,
+    const std::vector<std::uint32_t>& speakers,
+    std::vector<std::vector<std::int32_t>>& pcm, bool reverse, bool matrix_only) {
+    const std::array<unsigned, 3> modes = reverse
+        ? std::array<unsigned, 3>{4, 3, 2} : std::array<unsigned, 3>{1, 5, 0};
+    if (frame.objects.empty()) {
+        for (const auto mode : modes) native_renderers_[mode].unregister_all();
+        return true;
+    }
+    if (!frame.samples_per_channel || frame.samples_per_channel % 256U || frame.objects.size() > 32U
+        || speakers.size() != pcm.size()) return false;
+    std::uint32_t mask = 0;
+    for (const auto speaker : speakers) {
+        if (!speaker || (speaker & (speaker - 1U)) || (mask & speaker)) return false;
+        mask |= speaker;
+    }
+    for (const auto& channel : pcm) if (channel.size() != frame.samples_per_channel) return false;
+    std::vector<std::uint8_t> bases(frame.waveform_base_by_id.size());
+    for (std::size_t i = 0; i < bases.size(); ++i) {
+        if (frame.waveform_base_by_id[i] == 0xFFFFFFFFU) continue;
+        if (frame.waveform_base_by_id[i] > 255U) return false;
+        bases[i] = static_cast<std::uint8_t>(frame.waveform_base_by_id[i]);
+    }
+    native_waveform_scratch_.resize(frame.waveform_channels.size());
+    for (unsigned offset = 0; offset < frame.samples_per_channel; offset += 256U) {
+        for (std::size_t c = 0; c < native_waveform_scratch_.size(); ++c) {
+            if (frame.waveform_channels[c].size() < offset + 256U) return false;
+            auto& scratch = native_waveform_scratch_[c];
+            scratch.resize(256);
+            std::copy_n(frame.waveform_channels[c].data() + offset, 256, scratch.data());
+        }
+        std::vector<std::int32_t*> output;
+        for (unsigned bit = 0; bit < 32U; ++bit) if (mask & (1U << bit)) {
+            const auto channel = std::find(speakers.begin(), speakers.end(), 1U << bit) - speakers.begin();
+            output.push_back(pcm[channel].data() + offset);
+        }
+        for (const auto mode : modes) {
+            if (matrix_only && mode != 1U) continue;
+            auto& state = native_states_[mode];
+            auto& renderer = native_renderers_[mode];
+            state.initialized = true;
+            state.update.mode = mode;
+            state.update.chunk_offsets = bases;
+            std::vector<dtsx::io::P2ObjectRenderPacket> packets(frame.objects.size());
+            std::vector<dtsx::io::P2ObjectRenderPacket*> all;
+            for (std::size_t i = 0; i < packets.size(); ++i) {
+                if (matrix_only && frame.objects[i].preamble.metadata_mode < 2U) continue;
+                if (!dtsx::io::p2_make_object_render_packet(frame.objects[i], mode, true, packets[i])) return false;
+                for (const auto& channel : native_waveform_scratch_) packets[i].planes.push_back(channel.data());
+                all.push_back(&packets[i]);
+            }
+            bool reverse_spatial = false;
+            if (reverse && !dtsx::io::p2_object_requires_spatial_reverse(all, reverse_spatial)) return false;
+            if (!dtsx::io::p2_prepare_object_presentation(renderer, state, mask, 256, 32, 512, reverse_spatial)) return false;
+            std::array<dtsx::io::P2ObjectRenderPacket*, 32> selected{};
+            unsigned count = 0;
+            bool fallback = false;
+            if (!dtsx::io::p2_select_render_objects(state, all, selected, count, fallback)) return false;
+            std::vector<const dtsx::io::P2ObjectRenderPacket*> inputs(selected.begin(), selected.begin() + count);
+            state.update.enabled = offset == 0;
+            bool rendered = false;
+            if (!dtsx::io::p2_render_object_presentation(renderer, state, inputs, 256, output.data(),
+                    32768U, reverse, rendered, matrix_only)) return false;
+        }
+    }
+    return true;
+}
+
 bool ObjectAudioRenderer::render(
     const DecodedObjectAudioFrame& frame,
     std::vector<std::vector<std::int32_t>>& output) {
+    return render_objects(frame, output, nullptr);
+}
+
+bool ObjectAudioRenderer::render_matrix(
+    const DecodedObjectAudioFrame& frame,
+    const std::vector<std::uint32_t>& speakers,
+    std::vector<std::vector<std::int32_t>>& output) {
+    return render_objects(frame, output, &speakers);
+}
+
+bool ObjectAudioRenderer::render_objects(
+    const DecodedObjectAudioFrame& frame,
+    std::vector<std::vector<std::int32_t>>& output,
+    const std::vector<std::uint32_t>* matrix_speakers) {
+    const auto destinations = matrix_speakers ? matrix_speakers->size() : layout_.channels.size();
     output.assign(
-        layout_.channels.size(),
+        destinations,
         std::vector<std::int32_t>(
             frame.samples_per_channel, 0));
+    if (bound_f1_objects(frame)) {
+        if (matrix_speakers) {
+            if (std::none_of(frame.objects.begin(), frame.objects.end(), [](const auto& object) {
+                    return object.preamble.metadata_mode >= 2U;
+                })) {
+                native_renderers_[1].unregister_all();
+                return true;
+            }
+            return render_bound_objects(frame, *matrix_speakers, output, false, true);
+        }
+        std::vector<std::uint32_t> speakers = layout_.native_speakers;
+        if (speakers.empty()) {
+            const bool sides = std::find(layout_.channels.begin(), layout_.channels.end(), "SL") != layout_.channels.end();
+            const bool backs = std::find(layout_.channels.begin(), layout_.channels.end(), "BL") != layout_.channels.end();
+            for (const auto& channel : layout_.channels) {
+                std::string_view name = channel;
+                if (!layout_.native_speaker_names) {
+                    if (!sides && name == "BL") name = "SL";
+                    else if (!sides && name == "BR") name = "SR";
+                    else if (backs && name == "SL") name = "LSS";
+                    else if (backs && name == "SR") name = "RSS";
+                }
+                std::uint32_t speaker = 0;
+                if (!dtsx::standard_speaker_mask(name, speaker)) return false;
+                speakers.push_back(speaker);
+            }
+        }
+        return render_bound_objects(frame, speakers, output, false);
+    }
+    // shortcut: unbound legacy metadata keeps its renderer until its binding namespace is recovered.
     // Player renderers are distinct native instances: mode 0 handles
     // spatial metadata, mode 1 handles channel/1-to-1 metadata, and mode 5
     // handles layout-specific alternative render sets.
     std::array<std::vector<WaveformRenderBlock>, 3> render_groups;
     std::array<std::vector<GainKey>, 3> render_key_groups;
     std::vector<GainKey> render_keys;
-    const std::vector<std::uint32_t> metadata_speakers =
-        dtsx::expand_speaker_activity_mask(
-            frame.metadata_speaker_activity_mask);
-    const std::int32_t presentation_gain_q23 =
-        decode_object_presentation_gain_q23(
-            frame.presentation_gain_code);
-    const std::int32_t alternative_presentation_gain_q23 =
-        frame.alternative_presentation_gain_present
-        ? decode_object_alternative_presentation_gain_q23(
-              frame.alternative_presentation_gain_code)
-        : presentation_gain_q23;
     for (std::size_t object_index = 0;
          object_index < frame.objects.size();
          ++object_index) {
         const dtsx::ObjectMetadataBlock& object =
             frame.objects[object_index];
+        if (matrix_speakers && object.preamble.metadata_mode < 2U) {
+            continue;
+        }
+        const auto context = object_presentation_context(frame, object);
+        const auto presentation_gain_q23 = decode_object_presentation_gain_q23(context.render_gain_code);
+        const auto alternative_presentation_gain_q23 = context.alternative_render_gain_present
+            ? decode_object_alternative_presentation_gain_q23(context.alternative_render_gain_code)
+            : presentation_gain_q23;
+        const auto metadata_speakers = dtsx::expand_speaker_activity_mask(context.speaker_activity_mask);
         const std::uint32_t object_id =
             object.object_id_available
             ? object.object_id
@@ -488,12 +618,12 @@ bool ObjectAudioRenderer::render(
         }
         std::vector<std::vector<std::int32_t>> waveform_gains(
             waveform_channels.size(),
-            std::vector<std::int32_t>(layout_.channels.size(), 0));
+            std::vector<std::int32_t>(destinations, 0));
         std::vector<std::vector<std::int32_t>>
             noncoherent_waveform_gains(
                 waveform_channels.size(),
                 std::vector<std::int32_t>(
-                    layout_.channels.size(), 0));
+                    destinations, 0));
         const std::uint8_t metadata_mode =
             object.preamble.metadata_mode;
         std::int32_t maximum_destination_gain = 0;
@@ -508,7 +638,7 @@ bool ObjectAudioRenderer::render(
                 metadata_speakers,
                 presentation_gain_q23,
                 waveform_gains,
-                noncoherent_waveform_gains);
+                noncoherent_waveform_gains, matrix_speakers);
         } else {
           const dtsx::AlternativeRenderSet* alternative =
               find_alternative_render_set(object, layout_);
@@ -566,11 +696,11 @@ bool ObjectAudioRenderer::render(
             }
             std::cerr
                 << " presentationGain="
-                << static_cast<unsigned>(frame.presentation_gain_code)
+                << static_cast<unsigned>(context.render_gain_code)
                 << " alternativePresentationGain="
-                << (frame.alternative_presentation_gain_present
+                << (context.alternative_render_gain_present
                         ? std::to_string(
-                              frame.alternative_presentation_gain_code)
+                              context.alternative_render_gain_code)
                         : std::string("normal"))
                 << " objectGainPresent="
                 << (object.spatial_header.gain_present ? 1 : 0)
@@ -595,7 +725,7 @@ bool ObjectAudioRenderer::render(
                 << " mode=" << static_cast<unsigned>(metadata_mode)
                 << " maxGainQ15=" << maximum_destination_gain
                 << " presentationGain="
-                << static_cast<unsigned>(frame.presentation_gain_code)
+                << static_cast<unsigned>(context.render_gain_code)
                 << " objectGainExponent="
                 << static_cast<unsigned>(
                        object.spatial_header.gain_exponent)
@@ -638,9 +768,9 @@ bool ObjectAudioRenderer::render(
                 block.samples =
                     frame.waveform_channels[channel_index].data();
                 block.sample_count = frame.samples_per_channel;
-                block.destination_gains.resize(layout_.channels.size());
+                block.destination_gains.resize(destinations);
                 for (std::size_t destination = 0;
-                     destination < layout_.channels.size();
+                     destination < destinations;
                      ++destination) {
                     const GainKey key{
                         renderer_mode,
@@ -728,6 +858,7 @@ bool ObjectAudioRenderer::remove_embedded_object_fold_down(
     const std::vector<std::uint32_t> bed_speakers =
         dtsx::expand_speaker_activity_mask(
             frame.bed_speaker_activity_mask);
+    if (bound_f1_objects(frame)) return render_bound_objects(frame, bed_speakers, frame.bed_channels, true);
     if (frame.bed_channels.empty()
         || bed_speakers.size() != frame.bed_channels.size()) {
         return frame.objects.empty();
@@ -758,20 +889,16 @@ bool ObjectAudioRenderer::remove_embedded_object_fold_down(
 
     std::array<std::vector<WaveformRenderBlock>, 3> render_groups;
     std::array<std::vector<GainKey>, 3> render_key_groups;
-    const std::int32_t presentation_gain_q23 =
-        decode_object_presentation_gain_q23(
-            frame.presentation_gain_code);
-    const std::int32_t alternative_presentation_gain_q23 =
-        frame.alternative_presentation_gain_present
-        ? decode_object_alternative_presentation_gain_q23(
-              frame.alternative_presentation_gain_code)
-        : presentation_gain_q23;
-
     for (std::size_t object_index = 0U;
          object_index < frame.objects.size();
          ++object_index) {
         const dtsx::ObjectMetadataBlock& object =
             frame.objects[object_index];
+        const auto context = object_presentation_context(frame, object);
+        const auto presentation_gain_q23 = decode_object_presentation_gain_q23(context.render_gain_code);
+        const auto alternative_presentation_gain_q23 = context.alternative_render_gain_present
+            ? decode_object_alternative_presentation_gain_q23(context.alternative_render_gain_code)
+            : presentation_gain_q23;
         const std::uint8_t metadata_mode =
             object.preamble.metadata_mode;
         if (metadata_mode > 3U
@@ -800,7 +927,7 @@ bool ObjectAudioRenderer::remove_embedded_object_fold_down(
             continue;
         }
         const std::uint32_t source_activity_mask =
-            frame.metadata_speaker_activity_mask;
+            context.reference_speaker_activity_mask;
         const dtsx::AlternativeRenderSet* alternative =
             metadata_mode <= 1U && source_activity_mask != 0U
             ? find_alternative_render_set(
@@ -878,7 +1005,7 @@ bool ObjectAudioRenderer::remove_embedded_object_fold_down(
             if (metadata_mode >= 1U) {
                 const std::vector<std::uint32_t> metadata_speakers =
                     dtsx::expand_speaker_activity_mask(
-                        frame.metadata_speaker_activity_mask);
+                        context.speaker_activity_mask);
                 calculate_explicit_destination_gains(
                     object,
                     bed_layout,

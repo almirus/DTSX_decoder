@@ -55,7 +55,9 @@ bool unpack_ace_coarse_residuals(
         return false;
     }
     const std::size_t begin = source.position();
-    if (!read_ace_golomb_limited(source, 8U, 0U, 7U, initial_code)) {
+    // C411D -> C3130: finite Golomb(parameter0, alphabet7), codes0..6.
+    // There is no stop bit after code6. Alphabet8 consumes the next field.
+    if (!read_ace_unary(source, 7U, initial_code)) {
         return false;
     }
     for (std::uint32_t band = 0U; band < control.band_count; ++band) {

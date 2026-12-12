@@ -28,14 +28,19 @@ bool ace_schedule_next_band(
     std::uint32_t consumed_bits,
     AceBandScheduleEntry& entry) noexcept {
     entry = {};
-    if (state.current_band >= state.coded_bands
+    const std::uint32_t band_count = state.band_count != 0U
+        ? state.band_count : state.coded_bands;
+    const bool coded = state.current_band < state.coded_bands;
+    if (state.coded_bands > band_count || band_count > 22U
+        || state.current_band >= band_count
+        || (!coded && consumed_bits != 0U)
         || state.used_bits > state.total_bits
         || state.deferred_reserve_bits > state.total_bits - state.used_bits) {
         return false;
     }
     const std::uint32_t remaining = state.total_bits - state.used_bits
         - state.deferred_reserve_bits;
-    const std::int64_t desired = static_cast<std::int64_t>(
+    const std::int64_t desired = !coded ? 0 : static_cast<std::int64_t>(
         signalled_allocation) + ace_distribute_running_balance(
             state.running_balance, state.coded_bands - state.current_band);
     const std::uint32_t allocation = desired <= 0 ? 0U
@@ -75,7 +80,8 @@ bool ace_schedule_band_allocations(
     std::vector<AceBandScheduleEntry>& schedule) noexcept {
     schedule.clear();
     if (input.signalled_allocation == nullptr || input.consumed_bits == nullptr
-        || input.band_count == 0U || input.coded_bands > input.band_count
+        || input.band_count == 0U || input.band_count > 22U
+        || input.coded_bands > input.band_count
         || input.initial_used_bits > input.total_bits) {
         return false;
     }
@@ -84,16 +90,9 @@ bool ace_schedule_band_allocations(
     AceBandScheduleState state{
         input.total_bits, input.initial_used_bits, input.coded_bands, 0U,
         0U, input.initial_running_balance, input.reserve_bits,
-        input.reserve_enabled};
+        input.reserve_enabled, static_cast<std::uint32_t>(input.band_count)};
 
     for (std::size_t band = 0U; band < input.band_count; ++band) {
-        if (band >= input.coded_bands) {
-            if (input.consumed_bits[band] != 0U) {
-                return false;
-            }
-            schedule.push_back({});
-            continue;
-        }
         AceBandScheduleEntry entry{};
         if (!ace_schedule_next_band(
                 state, input.signalled_allocation[band],

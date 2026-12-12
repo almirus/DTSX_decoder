@@ -55,7 +55,27 @@ struct AceVqDecodeResult final {
     std::uint32_t bits_consumed = 0U;
     std::uint32_t nonzero_components = 0U;
     std::vector<std::int32_t> signed_pulses;
+    std::uint32_t raw_sign_mask = 0U;
 };
+
+// Windows D07A0 after BitsDecode: unsigned pulse vector -> signed pulses
+// and native Q29 residual. Wrap32 energy/products, restoring integer sqrt,
+// separate rounded gain product; consumes mask LSBs from the last nonzero.
+[[nodiscard]] bool ace_vq_normalize_pulses_i32(
+    std::vector<std::int32_t>& pulses,
+    std::uint32_t sign_mask,
+    std::int32_t gain_q29,
+    std::vector<std::int32_t>& residual) noexcept;
+
+// Internal entropy + fixed residual path. Uses actual unsigned-pyramid
+// codeword and sign bits, accepting a native recursive Q29 gain explicitly.
+[[nodiscard]] bool ace_vq_decode_signed_pyramid_i32(
+    AceBitReader& source,
+    std::uint32_t components,
+    std::uint32_t pulses,
+    std::int32_t gain_q29,
+    std::vector<std::int32_t>& residual,
+    AceVqDecodeResult& result) noexcept;
 
 struct AceVqLeaf final {
     std::uint32_t component_offset = 0U;
@@ -64,12 +84,30 @@ struct AceVqLeaf final {
     float gain = 0.0F;
     std::vector<std::int32_t> signed_pulses;
     std::vector<float> normalized_pulses;
+    // Native sub_9E680 a4: beta endpoints disable the weak child's SHF
+    // independently of its zero gain. This also suppresses PRNG draws.
+    bool hole_fill_enabled = true;
+    // PulseDecode receives the current recursive block count, not the
+    // parent band's TF count. InBandEnergySmoothing uses this leaf value.
+    std::uint32_t block_count = 1U;
+    // Parallel Windows residual before SHF/smoothing/TF/scalar gain. Derived
+    // from decoded integer pulses and rounded recursive gain, never float.
+    std::int32_t gain_q29 = 0;
+    std::vector<std::int32_t> normalized_i32;
 };
 
-// Native recursive `read_split_vector` control result. The coefficients are
-// intentionally not exposed here: this stage is used by the ACE payload path
-// to establish exact bit consumption before fixed-point dequant/MDCT are
-// connected to product PCM.
+// Windows C56B0: source pow2 table, divider/sqrt and endpoint branches.
+// angle_components is the right partition size passed by CFFA0.
+[[nodiscard]] bool ace_beta_norms_windows_i32(
+    std::int32_t beta_q15,
+    std::uint32_t angle_components,
+    std::int32_t& left_q29,
+    std::int32_t& right_q29,
+    std::int32_t& allocation_delta) noexcept;
+
+// Native recursive `read_split_vector` control result. Leaves retain both
+// Sony float and Windows integer residuals; subsequent dequant stages and
+// product PCM selection remain separate from this entropy boundary.
 struct AceVqPayloadResult final {
     std::uint32_t bits_consumed = 0U;
     std::uint32_t leaf_count = 0U;
@@ -84,6 +122,11 @@ struct AceVqPayloadResult final {
     const AceVqPayloadResult& payload,
     std::uint32_t components,
     std::vector<float>& vector) noexcept;
+
+[[nodiscard]] bool ace_vq_assemble_vector_i32(
+    const AceVqPayloadResult& payload,
+    std::uint32_t components,
+    std::vector<std::int32_t>& vector) noexcept;
 
 // Native counterpart: DTSAceBandDequant_StereoDecMidSideRevert().  `mid` and
 // `side` are replaced in place by L/R and each resulting vector is normalized
@@ -101,6 +144,9 @@ struct AceBandRatio final {
     float left_norm = 0.0F;
     float right_norm = 0.0F;
     std::int32_t mid_side_angle_q15 = 0;
+    // Literal Windows C56B0 norms for integer final M/S reversion.
+    std::int32_t left_norm_q29 = 0;
+    std::int32_t right_norm_q29 = 0;
 };
 
 // Native counterpart: dtsAce_ComputeNormsFromBeta(). Stereo M/S coding

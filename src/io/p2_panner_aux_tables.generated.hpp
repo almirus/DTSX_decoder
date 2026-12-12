@@ -1,0 +1,141 @@
+#pragma once
+#include <array>
+#include <cstdint>
+namespace dtsx::io::p2_panner_aux_tables {
+// Windows 7A070 stack literals loaded from F2C90/F2D60/F2BE0/F2C30.
+// DLL SHA256: 0fb48a12aef354016992e5fc2a34ea7ef4852711a5f48a66bdff07661285c4ca
+inline constexpr std::array<std::array<std::int32_t,6>,4> gains{{
+    {0,0,1073741824,0,0,0},
+    {0,0,0,1073741824,0,0},
+    {1073741824,0,0,0,1073741824,0},
+    {0,1073741824,0,0,0,1073741824},
+}};
+// Polar Q22 angle pairs from F2C40/F2CB0/F2CC0.
+inline constexpr std::array<std::array<std::int32_t,2>,6> positions{{
+    {-566231040,0},
+    {566231040,0},
+    {-188743680,188743680},
+    {188743680,188743680},
+    {-566231040,188743680},
+    {566231040,188743680},
+}};
+// 718B0 two-anchor recipe, F2CA0/F2D70 gains and F2D80/F2D90 angles.
+inline constexpr std::array<std::array<std::int32_t,4>,2> pair_gains{{
+    {1073741824,0,1073741824,0},
+    {0,1073741824,0,1073741824},
+}};
+inline constexpr std::array<std::array<std::int32_t,2>,4> pair_positions{{
+    {-188743680,-188743680},
+    {188743680,-188743680},
+    {-566231040,-188743680},
+    {566231040,-188743680},
+}};
+// 720E0 / 72430 literal lower-recipe coefficient columns.
+inline constexpr std::array<std::array<std::int32_t,4>,5> labelled_gains{{
+    {0,0,1018658880,339517152},
+    {0,0,339517152,1018658880},
+    {0,0,759242816,0},
+    {0,0,0,759242816},
+    {0,0,759242816,759242816},
+}};
+// Literal columns for labelled height recipes, in RVA order.
+inline constexpr std::array<unsigned,17> height_gain_rvas{0xF2BD0,0xF2C00,0xF2C10,0xF2C50,0xF2C60,0xF2C80,0xF2CD0,0xF2CF0,0xF2D00,0xF2D10,0xF2D30,0xF2D40,0xF2C70,0xF2D20,0xF2BC0,0xF2BF0,0xF2C20};
+inline constexpr std::array<std::array<std::int32_t,4>,17> height_gains{{
+    {759242816,0,0,0},
+    {0,759242816,0,0},
+    {759242816,759242816,0,0},
+    {0,0,759242816,0},
+    {759242816,0,759242816,0},
+    {759242816,0,844820096,0},
+    {0,0,625239872,219687584},
+    {0,0,219687584,625239872},
+    {0,0,0,759242816},
+    {0,759242816,0,759242816},
+    {0,0,759242816,759242816},
+    {0,759242816,0,844820096},
+    {1073741824,0,759242816,0},
+    {0,1073741824,0,759242816},
+    {260382400,0,0,0},
+    {0,260382400,0,0},
+    {1041636928,1041636928,0,0},
+}};
+// Literal F26F0 selector map: filtered mask and generator RVA.
+inline constexpr std::array<std::array<std::uint32_t,2>,76> recipes{{
+    {0x6U,0x718b0U},
+    {0x1800U,0x718b0U},
+    {0x60000U,0x718b0U},
+    {0x61806U,0x71b60U},
+    {0x1806U,0x71b60U},
+    {0x60006U,0x71b60U},
+    {0x61800U,0x71b60U},
+    {0x7U,0x71b60U},
+    {0x1801U,0x71b60U},
+    {0x60001U,0x71b60U},
+    {0x61807U,0x71b60U},
+    {0x1807U,0x71b60U},
+    {0x60007U,0x71b60U},
+    {0x61801U,0x71b60U},
+    {0x606U,0x71b60U},
+    {0x1e00U,0x71b60U},
+    {0x60600U,0x71b60U},
+    {0x61e06U,0x71b60U},
+    {0x1e06U,0x71b60U},
+    {0x60606U,0x71b60U},
+    {0x61e00U,0x71b60U},
+    {0x607U,0x71b60U},
+    {0x1e01U,0x71b60U},
+    {0x60601U,0x71b60U},
+    {0x61e07U,0x71b60U},
+    {0x1e07U,0x71b60U},
+    {0x60607U,0x71b60U},
+    {0x61e01U,0x71b60U},
+    {0x1eU,0x720e0U},
+    {0x1fU,0x720e0U},
+    {0x181eU,0x720e0U},
+    {0x181fU,0x720e0U},
+    {0x6001eU,0x720e0U},
+    {0x6001fU,0x720e0U},
+    {0x6181eU,0x720e0U},
+    {0x6181fU,0x720e0U},
+    {0x5eU,0x72430U},
+    {0x5fU,0x72430U},
+    {0x185eU,0x72430U},
+    {0x185fU,0x72430U},
+    {0x6005eU,0x72430U},
+    {0x6005fU,0x72430U},
+    {0x6185eU,0x72430U},
+    {0x6185fU,0x72430U},
+    {0x787U,0x72810U},
+    {0x19fU,0x72810U},
+    {0x786U,0x72810U},
+    {0x19eU,0x72810U},
+    {0x60787U,0x72810U},
+    {0x6019fU,0x72810U},
+    {0x60786U,0x72810U},
+    {0x6019eU,0x72810U},
+    {0x7c7U,0x72810U},
+    {0x1dfU,0x72810U},
+    {0x7c6U,0x72810U},
+    {0x1deU,0x72810U},
+    {0x607c7U,0x72810U},
+    {0x601dfU,0x72810U},
+    {0x607c6U,0x72810U},
+    {0x601deU,0x72810U},
+    {0x1f87U,0x72810U},
+    {0x199fU,0x72810U},
+    {0x1f86U,0x72810U},
+    {0x199eU,0x72810U},
+    {0x61f87U,0x72810U},
+    {0x6199fU,0x72810U},
+    {0x61f86U,0x72810U},
+    {0x6199eU,0x72810U},
+    {0x1fc7U,0x72810U},
+    {0x19dfU,0x72810U},
+    {0x1fc6U,0x72810U},
+    {0x19deU,0x72810U},
+    {0x61fc7U,0x72810U},
+    {0x619dfU,0x72810U},
+    {0x61fc6U,0x72810U},
+    {0x619deU,0x72810U},
+}};
+}

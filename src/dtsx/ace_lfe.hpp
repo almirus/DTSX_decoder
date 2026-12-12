@@ -33,6 +33,7 @@ struct AceLfeChannelData final {
     int output_binary_point) noexcept;
 
 struct AceLfeStreamData final {
+    // One coded plane shared by all 1..4 registered output channels.
     std::vector<AceLfeChannelData> channels;
     std::size_t bits_consumed = 0U;
 };
@@ -58,10 +59,22 @@ enum class AceLfeParseResult {
     bool predictive_stream_set,
     AceLfeStreamData& stream) noexcept;
 
+// Native C5210 outputs signed PCM24 after interpolation/rounding. Keep this
+// integer boundary for ACEW buses; float output below is a compatibility view.
+[[nodiscard]] bool decode_ace_lfe_stream_pcm24(
+    const AceLfeStreamData& stream,
+    std::uint32_t frame_duration,
+    AceLfeDecoderState& state,
+    std::vector<std::vector<std::int32_t>>& previous_pcm,
+    bool forced_off = false) noexcept;
+
 [[nodiscard]] bool decode_ace_lfe_stream(
     const AceLfeStreamData& stream,
     std::uint32_t frame_duration,
     AceLfeDecoderState& state,
-    std::vector<std::vector<float>>& previous_pcm) noexcept;
+    std::vector<std::vector<float>>& previous_pcm,
+    // Native config[1]: only stream.channels.size() is needed. Skip payload
+    // reconstruction, zero the new decimated bank, retain interpolation tail.
+    bool forced_off = false) noexcept;
 
 } // namespace dtsx

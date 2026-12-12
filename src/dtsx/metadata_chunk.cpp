@@ -65,6 +65,7 @@ bool unpack_metadata_chunk_payload(
     bitstream::Cursor element_source = source;
     std::uint32_t element_offset = 0U;
     envelope.elements.reserve(envelope.element_sizes.size());
+    std::vector<MetadataAudioBinding> resource_prefixes;
     for (const std::uint8_t size : envelope.element_sizes) {
         bitstream::Cursor preliminary_source = element_source;
         const PreliminaryMetadataHeader preliminary =
@@ -73,7 +74,11 @@ bool unpack_metadata_chunk_payload(
         const std::uint8_t payload_first_byte =
             size == 0U ? 0U : static_cast<std::uint8_t>(
                 preliminary_source.lookahead_unsigned(8U));
-        envelope.elements.push_back(MetadataElementHeader{
+        // 7D180 admits primary F1 only for format2, before allocating bindings.
+        const bool admitted = preliminary.chunk_id != 241U || !preliminary.primary
+            || (size >= 2U && (preliminary_source.lookahead_unsigned(9U) & 15U) == 1U);
+        if (admitted) {
+            MetadataElementHeader element{
             preliminary.chunk_id,
             preliminary.raw_flags,
             size,
@@ -83,7 +88,14 @@ bool unpack_metadata_chunk_payload(
             preliminary.alternate_association,
             preliminary.association_type,
             preliminary.association_index,
-            payload_first_byte});
+            payload_first_byte};
+            MetadataAudioBinding binding;
+            if (unpack_metadata_audio_binding(element_source.limited(8U * (2U + size)), association_mode, binding, &resource_prefixes)) {
+                resource_prefixes.push_back(binding);
+                element.audio_binding = std::move(binding);
+            }
+            envelope.elements.push_back(std::move(element));
+        }
         element_source.fast_forward(
             static_cast<std::int32_t>(8U * (2U + size)));
         element_offset += 2U + size;

@@ -1,6 +1,7 @@
 #include "dtsx/ace_mdct.hpp"
 #include "dtsx/ace_mdct_swap_table.generated.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -51,14 +52,6 @@ PairF mul_f(const PairF a, const PairF b) noexcept {
 
 PairF reverse_f(const PairF value) noexcept {
     return {value.second, value.first};
-}
-
-PairF even_f(const PairF a, const PairF b) noexcept {
-    return {a.first, b.first};
-}
-
-PairF odd_f(const PairF a, const PairF b) noexcept {
-    return {a.second, b.second};
 }
 
 PairF load_f(
@@ -185,45 +178,41 @@ bool backward_rotate_initial_f32(
         || ltw3.size() < 4U || utw3.size() < 4U) {
         return false;
     }
-    const PairF l1{ltw1[0], ltw1[0]};
-    const PairF u1{utw1[0], utw1[0]};
-    const PairF l2 = reverse_f({ltw2[0], ltw2[1]});
-    const PairF u2 = reverse_f({utw2[0], utw2[1]});
-    const PairF l3a = reverse_f({ltw3[0], ltw3[1]});
-    const PairF l3b{ltw3[2], ltw3[3]};
-    const PairF u3a = reverse_f({utw3[0], utw3[1]});
-    const PairF u3b{utw3[2], utw3[3]};
+    // Sony AArch64 A7700 uses four float lanes, not the ARM32 two-lane
+    // transpose. Keep the vld2 / trn / zip / ext lane order explicitly.
     const std::size_t blocks = (std::size_t{1U} << exponent) / 8U;
     for (std::size_t block = 0U; block < blocks; ++block) {
         const std::size_t base = block * 8U;
-        const PairF x0{values[base], values[base + 2U]};
-        const PairF x1{values[base + 1U], values[base + 3U]};
-        const PairF x2{values[base + 4U], values[base + 6U]};
-        const PairF x3{values[base + 5U], values[base + 7U]};
-        const PairF p = sub_f(x1, mul_f(x0, l1));
-        const PairF q = sub_f(x3, mul_f(x2, l1));
-        const PairF a = add_f(mul_f(p, u1), x0);
-        const PairF b = add_f(mul_f(q, u1), x2);
-        const PairF r = sub_f(p, mul_f(a, l1));
-        const PairF s = sub_f(q, mul_f(b, l1));
-        const PairF t = even_f(r, a);
-        const PairF u = odd_f(a, r);
-        const PairF v = even_f(s, b);
-        const PairF w = odd_f(b, s);
-        const PairF e = sub_f(u, mul_f(t, l2));
-        const PairF f = sub_f(w, mul_f(v, l2));
-        const PairF y = add_f(mul_f(e, u2), t);
-        const PairF x = add_f(mul_f(f, u2), v);
-        const PairF i = sub_f(e, mul_f(y, l2));
-        const PairF j = sub_f(sub_f(f, mul_f(x, l2)), mul_f(y, l3a));
-        const PairF x_final = sub_f(x, mul_f(i, l3b));
-        const PairF y_final = add_f(mul_f(j, u3a), y);
-        const PairF v31 = add_f(mul_f(x_final, u3b), i);
-        store_f(values, base, reverse_f(y_final));
-        store_f(values, base + 2U, v31);
-        store_f(values, base + 4U,
-            reverse_f(sub_f(x_final, mul_f(v31, l3b))));
-        store_f(values, base + 6U, sub_f(j, mul_f(y_final, l3a)));
+        std::array<float, 4> even{};
+        std::array<float, 4> odd{};
+        for (std::size_t lane = 0U; lane < 4U; ++lane) {
+            const float x = values[base + 2U * lane];
+            const float p = values[base + 2U * lane + 1U] - ltw1[0] * x;
+            even[lane] = x + utw1[0] * p;
+            odd[lane] = p - ltw1[0] * even[lane];
+        }
+        const std::array<float, 4> trn1{
+            even[0], odd[0], even[2], odd[2]};
+        const std::array<float, 4> trn2{
+            odd[1], even[1], odd[3], even[3]};
+        std::array<float, 4> rotated{};
+        std::array<float, 4> residual{};
+        for (std::size_t lane = 0U; lane < 4U; ++lane) {
+            const float p = trn2[lane] - ltw2[lane % 2U] * trn1[lane];
+            rotated[lane] = trn1[lane] + utw2[lane % 2U] * p;
+            residual[lane ^ 1U] = p - ltw2[lane % 2U] * rotated[lane];
+        }
+        // trn1/trn2 followed by zip1/zip2 and ext(..., 8).
+        const std::array<float, 4> low{
+            rotated[0], rotated[1], residual[0], residual[1]};
+        const std::array<float, 4> high{
+            residual[3], residual[2], rotated[3], rotated[2]};
+        for (std::size_t lane = 0U; lane < 4U; ++lane) {
+            const float p = high[lane] - ltw3[lane] * low[lane];
+            const float y = low[lane] + utw3[lane] * p;
+            values[base + lane] = y;
+            values[base + 7U - lane] = p - ltw3[lane] * y;
+        }
     }
     return true;
 }

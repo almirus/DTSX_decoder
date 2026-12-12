@@ -1,4 +1,5 @@
 #include "app/object_frame_decoder.hpp"
+#include "dtsx/metadata_audio_resources.hpp"
 
 #include "bitstream/dtsx_word_buffer.hpp"
 #include "dtsx/crc16.hpp"
@@ -105,90 +106,17 @@ std::vector<std::uint8_t> resolve_metadata_element_sizes(
         : resolved;
 }
 
-void merge_sparse_gain_set(
-    bool update_present,
-    std::uint32_t update_mask,
-    const std::vector<dtsx::SixBitUpdate>& update_values,
-    bool& state_present,
-    std::uint32_t& state_mask,
-    std::vector<dtsx::SixBitUpdate>& state_values) {
-    if (!update_present) {
-        return;
-    }
-    state_present = true;
-    state_mask = update_mask;
-    for (const dtsx::SixBitUpdate& replacement : update_values) {
-        bool replaced = false;
-        for (dtsx::SixBitUpdate& value : state_values) {
-            if (value.index == replacement.index) {
-                value.value = replacement.value;
-                replaced = true;
-                break;
-            }
-        }
-        if (!replaced) {
-            state_values.push_back(replacement);
-        }
-    }
-}
-
-void merge_waveform_gain_updates(
-    const std::vector<dtsx::WaveformMetadataUpdate>& updates,
-    std::vector<dtsx::WaveformMetadataUpdate>& state) {
-    if (state.size() < updates.size()) {
-        state.resize(updates.size());
-    }
-    for (std::size_t waveform = 0U;
-         waveform < updates.size();
-         ++waveform) {
-        const dtsx::WaveformMetadataUpdate& update = updates[waveform];
-        dtsx::WaveformMetadataUpdate& persistent = state[waveform];
-        merge_sparse_gain_set(
-            update.first_set_present,
-            update.first_mask,
-            update.first_values,
-            persistent.first_set_present,
-            persistent.first_mask,
-            persistent.first_values);
-        merge_sparse_gain_set(
-            update.second_set_present,
-            update.second_mask,
-            update.second_values,
-            persistent.second_set_present,
-            persistent.second_mask,
-            persistent.second_values);
-    }
-}
-
 void merge_object_update(
     dtsx::ObjectMetadataBlock update,
     dtsx::ObjectMetadataBlock& state) {
     const std::uint8_t mode =
         update.preamble.metadata_mode;
-    if (mode == 0U || !state.metadata_present) {
+    if (mode <= 1U || !state.metadata_present) {
         state = std::move(update);
         return;
     }
-    if (mode == 1U) {
-        std::vector<dtsx::WaveformMetadataUpdate>
-            sparse_updates = std::move(update.updates);
-        std::vector<dtsx::WaveformMetadataUpdate>
-            persistent_updates;
-        if (state.preamble.metadata_mode == 1U
-            || state.preamble.metadata_mode == 2U) {
-            persistent_updates = std::move(state.updates);
-        }
-        state = std::move(update);
-        state.updates = std::move(persistent_updates);
-        merge_waveform_gain_updates(
-            sparse_updates, state.updates);
-        return;
-    }
-
-    // Mode 2/3 metadata blocks are sparse.  The native object state keeps
-    // identifiers, waveform mapping and grouping fields when their presence
-    // bits are clear; replacing those fields with zero here breaks dynamic
-    // objects on the first gain-only update.
+    // Mode 2/3 keeps spatial payload, while the parsed common body fields replace it.
+    state.presentation = update.presentation;
     if (update.object_id_available) {
         state.object_id_available = true;
         state.object_id = update.object_id;
@@ -207,31 +135,23 @@ void merge_object_update(
         state.group_assignment_coherent =
             update.group_assignment_coherent;
     }
-    if (update.spatial_group_present) {
-        state.spatial_group_present = true;
-        state.spatial_group = update.spatial_group;
-    }
+    state.spatial_group_present = update.spatial_group_present;
+    state.spatial_group = update.spatial_group;
+    state.positions_present = update.positions_present;
+    state.interaction = update.interaction;
     state.inter_object_metadata_present =
         update.inter_object_metadata_present;
     state.flag_at_580 = update.flag_at_580;
-    const std::uint8_t previous_mode =
-        state.preamble.metadata_mode;
     state.preamble.metadata_mode = mode;
     state.preamble.waveform_count =
         update.preamble.waveform_count;
     state.preamble.waveform_types =
         std::move(update.preamble.waveform_types);
-    if (mode == 1U || mode == 2U) {
-        if (previous_mode != 1U && previous_mode != 2U) {
-            state.updates.clear();
-        }
-        merge_waveform_gain_updates(update.updates, state.updates);
-    } else {
-        state.updates = std::move(update.updates);
-    }
+    // 466B6..466D9 clears both coefficient banks before every mode1/2 body.
+    state.updates = std::move(update.updates);
     state.mode_three = std::move(update.mode_three);
+    state.alternative_rendering_present = update.alternative_rendering_present;
     if (update.alternative_rendering_present) {
-        state.alternative_rendering_present = true;
         state.alternative_speaker_mask_bits =
             update.alternative_speaker_mask_bits;
         state.alternative_render_sets =
@@ -310,6 +230,9 @@ ObjectFrameDecodeResult ObjectFrameDecoder::decode(
     std::vector<AssociatedWaveformRange>
         decoded_uhd_waveform_ranges;
     std::vector<dtsx::MetadataChunkLocation> chunks;
+    std::vector<dtsx::DecoderAudioResourceAsset> audio_resources;
+    std::vector<dtsx::MetadataAudioLink> audio_producers;
+    bool xll_resources_complete = lossy_object_assets.empty();
 
     // DTS_ObjectDecoder has two independent compressed-audio backends:
     // 0x400 (XLL) and 0x800 (lossy XXCH). DTSHD_UHDAssetDecoder iterates the
@@ -680,6 +603,18 @@ ObjectFrameDecodeResult ObjectFrameDecoder::decode(
             xll_pbr.begin()
                 + static_cast<std::ptrdiff_t>(
                     xll.common.frame_size));
+        dtsx::DecoderAudioResourceAsset audio_resource;
+        audio_resource.flags[0] = 1U;
+        dtsx::DecoderPrimaryAudioSources primary_sources;
+        primary_sources.coding_mode = asset.coding_mode;
+        primary_sources.present[0] = pending_core_valid_ ? 1U : 0U;
+        primary_sources.present[9] = 1U;
+        for (const auto& set : xll.channel_sets) primary_sources.xll.channels += set.probe.channel_count;
+        primary_sources.xll.channel_sets = xll.common.channel_set_count;
+        primary_sources.xll_only = primary_sources.xll;
+        audio_resource.primary = dtsx::decoder_primary_audio_resources(primary_sources, true);
+        // shortcut: other codec-resource producers are pending; collect complete XLL assets only.
+        xll_resources_complete = xll_resources_complete && (asset.coding_components & ~0x201U) == 0U;
         bool renderer_auxiliary_metadata_present = false;
         const bool use_assembled_metadata =
             metadata_in_assembled_xll
@@ -753,7 +688,8 @@ ObjectFrameDecodeResult ObjectFrameDecoder::decode(
                     std::move(envelope),
                     use_assembled_metadata
                         ? assembled_xll_words
-                        : nullptr});
+                        : nullptr,
+                    exss.stream_index});
             } else {
                 ++decoded.raw_metadata_envelope_parse_failures;
                 decoded.raw_metadata_envelope_failure_bytes +=
@@ -926,6 +862,21 @@ ObjectFrameDecodeResult ObjectFrameDecoder::decode(
                 : xll_packet.size();
             dtsx::bitstream::WordBuffer current_xll_words(
                 xll_packet, false);
+            auto physical_source = metadata_in_assembled_xll
+                ? assembled_xll_words->cursor() : current_xll_words.cursor();
+            if (associated_offset > object_buffer_size) {
+                last_error_ = "associated audio offset";
+                return ObjectFrameDecodeResult::Malformed;
+            }
+            physical_source.fast_forward(static_cast<std::int32_t>(8U * associated_offset));
+            physical_source = physical_source.limited(static_cast<std::uint32_t>(8U * (object_buffer_size - associated_offset)));
+            std::vector<dtsx::MetadataAudioLink> physical_producers;
+            if (!dtsx::unpack_metadata_audio_producers(physical_source, static_cast<std::uint8_t>(exss.asset_count),
+                asset.xll_associated_chunk_types, asset.xll_associated_chunk_extents, physical_producers)) {
+                last_error_ = "invalid associated audio extents";
+                return ObjectFrameDecodeResult::Malformed;
+            }
+            audio_producers.insert(audio_producers.end(), physical_producers.begin(), physical_producers.end());
             for (std::size_t associated_index = 0U;
                  associated_index
                      < asset.xll_associated_chunk_types.size();
@@ -933,40 +884,34 @@ ObjectFrameDecodeResult ObjectFrameDecoder::decode(
                 const std::uint8_t associated_chunk_type =
                     asset.xll_associated_chunk_types[
                         associated_index];
-                if (associated_offset + 5U > object_buffer_size) {
-                    break;
+                const auto chunk_offset = associated_offset;
+                const auto extent = asset.xll_associated_chunk_extents[associated_index];
+                associated_offset += extent;
+                if (associated_chunk_type != 65U && associated_chunk_type != 68U) {
+                    if (associated_chunk_type != 0x49U) xll_resources_complete = false;
+                    continue;
                 }
-                static constexpr std::array<std::uint8_t, 4U>
-                    kAssociationTypeBits = {0U, 1U, 2U, 2U};
-                const std::uint8_t association_type_bits =
-                    exss.asset_count >= 1U
-                            && exss.asset_count <= 4U
-                        ? kAssociationTypeBits[
-                              exss.asset_count - 1U]
-                        : 2U;
-                const std::uint8_t association_index_bits =
-                    static_cast<std::uint8_t>(
-                        8U - association_type_bits);
+                if (extent < 5U) {
+                    xll_resources_complete = false;
+                    continue;
+                }
+                const auto association_index = physical_producers[associated_index].id;
                 dtsx::bitstream::Cursor association_source =
                     metadata_in_assembled_xll
                     ? assembled_xll_words->cursor()
                     : current_xll_words.cursor();
                 association_source.fast_forward(
                     static_cast<std::int32_t>(
-                        8U * associated_offset));
-                const std::uint8_t association_index =
-                    static_cast<std::uint8_t>(
-                        association_source.extract_unsigned(8U)
-                        & ((1U << association_index_bits) - 1U));
-                const std::uint32_t object_frame_offset =
-                    associated_offset + 1U;
+                        8U * chunk_offset));
+                association_source.fast_forward(8);
                 dtsx::bitstream::Cursor object_source =
-                    association_source;
+                    association_source.limited(8U * (extent - 1U));
                 const std::uint32_t sync =
                     object_source.lookahead_unsigned(32U);
                 if (sync != dtsx::kXllSync
                     && sync != dtsx::kXllSyncLegacy) {
-                    break;
+                    xll_resources_complete = false;
+                    continue;
                 }
                 dtsx::XllCommonHeader object_common;
                 dtsx::bitstream::Cursor common_source = object_source;
@@ -974,14 +919,8 @@ ObjectFrameDecodeResult ObjectFrameDecoder::decode(
                         common_source, object_common)
                     || object_common.frame_size == 0U
                     || object_common.frame_size
-                           > object_buffer_size - object_frame_offset) {
-                    break;
-                }
-                const std::uint32_t associated_length =
-                    object_common.frame_size + 1U;
-                associated_offset += associated_length;
-                if (associated_chunk_type != 65U
-                    && associated_chunk_type != 68U) {
+                           > extent - 1U) {
+                    xll_resources_complete = false;
                     continue;
                 }
                 auto& object_decoders = associated_chunk_type == 65U
@@ -1007,7 +946,16 @@ ObjectFrameDecodeResult ObjectFrameDecoder::decode(
                            != decoded.samples_per_channel
                     || object_xll.sample_rate
                            != decoded.sample_rate) {
+                    xll_resources_complete = false;
                     continue;
+                }
+                if (audio_resource.object_decoder_count < audio_resource.objects.size()) {
+                    auto& resource = audio_resource.objects[audio_resource.object_decoder_count++];
+                    resource.codecs = 0x400U;
+                    for (const auto& set : object_xll.channel_sets) resource.channels += set.probe.channel_count;
+                    resource.channel_sets = object_xll.common.channel_set_count;
+                } else {
+                    xll_resources_complete = false;
                 }
                 const std::uint32_t waveform_base =
                     static_cast<std::uint32_t>(
@@ -1048,7 +996,7 @@ ObjectFrameDecodeResult ObjectFrameDecoder::decode(
                 }
             }
         }
-
+        audio_resources.push_back(audio_resource);
     }
     if (!decoded_uhd_waveform_ranges.empty()) {
         bool unique_associations = true;
@@ -1280,9 +1228,8 @@ ObjectFrameDecodeResult ObjectFrameDecoder::decode(
     }
 
     bool have_current_object_presentation = false;
-    std::size_t current_object_count = 0U;
-    bool current_object_ids_complete = false;
-    std::vector<std::uint32_t> current_object_ids;
+    std::vector<dtsx::ObjectMetadataBlock> current_objects;
+    std::array<std::size_t, 5> presentation_slots{};
     std::shared_ptr<const dtsx::bitstream::WordBuffer> core_words;
     if (pending_core_valid_) {
         core_words = std::make_shared<dtsx::bitstream::WordBuffer>(
@@ -1296,6 +1243,7 @@ ObjectFrameDecodeResult ObjectFrameDecoder::decode(
                 1U);
         for (dtsx::MetadataChunkLocation& chunk : core_chunks) {
             chunk.source_words = core_words;
+            chunk.parent_stream = 4U;
             ++decoded.raw_metadata_envelopes;
             ++decoded.core_metadata_envelopes;
             decoded.raw_metadata_elements +=
@@ -1326,10 +1274,75 @@ ObjectFrameDecodeResult ObjectFrameDecoder::decode(
             words.cursor(),
             static_cast<std::uint32_t>(elementary.bytes.size()),
             static_cast<std::uint8_t>(exss.asset_count));
+    for (auto& chunk : scanned_chunks) chunk.parent_stream = exss.stream_index;
     chunks.insert(
         chunks.end(),
         std::make_move_iterator(scanned_chunks.begin()),
         std::make_move_iterator(scanned_chunks.end()));
+    std::vector<dtsx::MetadataAudioBinding> audio_bindings;
+    bool metadata_links_complete = true;
+    for (const auto& chunk : chunks) {
+        if (!chunk.envelope.crc_valid) continue;
+        if (chunk.parent_stream != exss.stream_index) {
+            metadata_links_complete = false;
+            continue;
+        }
+        for (const auto& element : chunk.envelope.elements) {
+            if (element.audio_binding) audio_bindings.push_back(*element.audio_binding);
+            else if (element.chunk_id == 241U || (element.chunk_id >= 1U && element.chunk_id <= 4U)) {
+                metadata_links_complete = false;
+            }
+        }
+    }
+    if (metadata_links_complete && xll_resources_complete && exss.asset_count == 1U) {
+        audio_producers = dtsx::metadata_audio_producer_pool(audio_bindings, audio_producers);
+        const auto selected = dtsx::collect_metadata_audio_bindings(audio_bindings, audio_producers, 2U, 0U, 0U, false);
+        if (!dtsx::valid_metadata_audio_bindings(selected)) {
+            last_error_ = "invalid metadata audio producer links";
+            return ObjectFrameDecodeResult::Malformed;
+        }
+        const auto groups = dtsx::metadata_audio_object_groups(selected, audio_producers);
+        const auto bed_group = dtsx::metadata_audio_bed_group(selected, audio_producers);
+        for (auto& resource : audio_resources) {
+            if (!dtsx::add_metadata_audio_bed_resources(bed_group, selected, false, resource.primary)) {
+                metadata_links_complete = false;
+            }
+            if (groups.size() > resource.objects.size()) {
+                last_error_ = "too many metadata audio resource groups";
+                return ObjectFrameDecodeResult::Malformed;
+            }
+            resource.objects = {};
+            resource.object_decoder_count = static_cast<std::uint32_t>(groups.size());
+            for (std::size_t i = 0; i < groups.size(); ++i) {
+                if (!dtsx::metadata_audio_object_resources(groups[i], selected, false, resource.objects[i])) {
+                    metadata_links_complete = false;
+                }
+            }
+        }
+        for (const auto& binding : selected) for (auto& resource : audio_resources) {
+            if (binding.tag == 2U) resource.flags[4] = 1U;
+            if (binding.tag == 3U) resource.flags[5] = 1U;
+            if (binding.tag == 4U) resource.flags[1] = 1U;
+            if (binding.tag == 241U && binding.primary == 1U) {
+                resource.flags[2] = 1U;
+                resource.object_buffers = {14U, 14U, 512U};
+            }
+        }
+    }
+    if (dtsx::decoder_audio_resources_core_only(audio_resources)) {
+        for (auto& resource : audio_resources) resource.primary = {0x1FFU, 8, 4, 0};
+    }
+    // shortcut: audio ownership is confirmed for single XLL assets; extend with other backend/asset producers.
+    if (presentation_bindings_.prepare(chunks,
+        metadata_links_complete && xll_resources_complete && exss.asset_count == 1U && audio_resources.size() == exss.asset_count
+            ? &audio_resources : nullptr,
+        exss.stream_index)) {
+        presentation_object_state_ = {};
+        object_state_.clear();
+    }
+    have_current_object_presentation = std::any_of(chunks.begin(), chunks.end(), [](const auto& chunk) {
+        return chunk.envelope.crc_valid;
+    });
     for (const dtsx::MetadataChunkLocation& chunk : chunks) {
         // dtsCheckValidMetaDataChunk keeps CRC validity as state, while the
         // native metadata parser rejects the chunk before applying objects
@@ -1337,11 +1350,24 @@ ObjectFrameDecodeResult ObjectFrameDecoder::decode(
         if (!chunk.envelope.crc_valid) {
             continue;
         }
+        std::vector<dtsx::AudioPresentationMetadata> local_preceding;
+        auto* preceding_presentations = presentation_bindings_.preceding(chunk.parent_stream);
+        if (preceding_presentations == nullptr) preceding_presentations = &local_preceding;
         for (const dtsx::MetadataElementHeader& element :
              chunk.envelope.elements) {
             if (element.chunk_id != 241U || !element.primary) {
                 continue;
             }
+            auto* retained_slot = presentation_bindings_.next(chunk.parent_stream);
+            std::vector<dtsx::ObjectMetadataBlock> unowned_state;
+            auto* slot_objects = &unowned_state;
+            if (chunk.parent_stream < presentation_object_state_.size()) {
+                auto& slots = presentation_object_state_[chunk.parent_stream];
+                const auto index = presentation_slots[chunk.parent_stream]++;
+                if (slots.size() <= index) slots.resize(index + 1U);
+                slot_objects = &slots[index];
+            }
+            auto& previous_objects = *slot_objects;
             const std::uint32_t element_byte_offset =
                 chunk.byte_offset
                 + chunk.element_prefix_bytes
@@ -1352,6 +1378,8 @@ ObjectFrameDecodeResult ObjectFrameDecoder::decode(
                 : words.cursor();
             metadata_source.fast_forward(static_cast<std::int32_t>(
                 8U * element_byte_offset));
+            const auto interaction_tail_boundary = metadata_source.remaining_bits()
+                - (std::min)(metadata_source.remaining_bits(), 8U * element.payload_size);
 
             dtsx::PreliminaryMetadataHeader preliminary;
             preliminary.chunk_id = element.chunk_id;
@@ -1365,11 +1393,16 @@ ObjectFrameDecodeResult ObjectFrameDecoder::decode(
             preliminary.association_index =
                 element.association_index;
             dtsx::AudioPresentationMetadata presentation;
+            // 45680 clears binding+1; 7DD50 stores the physical ExSS index at parent+9.
+            const dtsx::ObjectMetadataIdContext id_context{0U, chunk.parent_stream};
             if (!dtsx::unpack_audio_presentation_metadata(
                     metadata_source,
                     preliminary,
                     preliminary.short_form,
-                    presentation)) {
+                    presentation,
+                    chunk.parent_stream < 4U ? &id_context : nullptr,
+                    preceding_presentations,
+                    retained_slot != nullptr && retained_slot->has_value() ? &retained_slot->value() : nullptr)) {
                 continue;
             }
             ++decoded.metadata_presentation_headers;
@@ -1394,38 +1427,29 @@ ObjectFrameDecodeResult ObjectFrameDecoder::decode(
                         object.waveform_id);
                 if (!waveform_decoder_available[object_index]
                     && !object.metadata_present) {
-                    std::size_t previous_index = object_state_.size();
-                    if (object.object_id_available) {
-                        for (std::size_t candidate = 0U;
-                             candidate < object_state_.size();
-                             ++candidate) {
-                            if (object_state_[candidate].object_id_available
-                                && object_state_[candidate].object_id
-                                    == object.object_id) {
-                                previous_index = candidate;
-                                break;
-                            }
-                        }
-                    } else if (object_index < object_state_.size()) {
-                        previous_index = object_index;
-                    }
-                    if (previous_index < object_state_.size()) {
-                        const dtsx::ObjectMetadataBlock& previous =
-                            object_state_[previous_index];
-                        waveform_decoder_available[object_index] =
-                            decoder_available_for_waveform(
-                                previous.waveform_id_available,
-                                previous.waveform_id);
+                    if (object_index < previous_objects.size()) {
+                        const auto& previous = previous_objects[object_index];
+                        waveform_decoder_available[object_index] = decoder_available_for_waveform(
+                            previous.waveform_id_available, previous.waveform_id);
                     }
                 }
             }
             if (!dtsx::unpack_audio_presentation_object_bodies(
                 metadata_source,
                 presentation,
-                &waveform_decoder_available)) {
+                &waveform_decoder_available, interaction_tail_boundary)) {
                 ++decoded.metadata_body_parse_failures;
                 decoded.metadata_body_failure_declared_bytes +=
                     element.payload_size;
+                continue;
+            }
+            preceding_presentations->push_back(presentation);
+            if (retained_slot != nullptr) *retained_slot = presentation;
+            if (presentation.lnd.present) {
+                // LnD-only packets do not replace object presentation gains or state.
+                have_current_object_presentation = true;
+                const auto count = (std::min)(presentation.objects.size(), previous_objects.size());
+                current_objects.insert(current_objects.end(), previous_objects.begin(), previous_objects.begin() + count);
                 continue;
             }
             if (presentation.speaker_count != 0U) {
@@ -1438,76 +1462,34 @@ ObjectFrameDecodeResult ObjectFrameDecoder::decode(
                 presentation.alternative_render_gain_present;
             alternative_presentation_gain_code_ =
                 presentation.alternative_render_gain_code;
-            if (presentation.metadata_present) {
-                have_current_object_presentation = true;
-                current_object_count = presentation.objects.size();
-                current_object_ids.clear();
-                current_object_ids_complete = true;
-                for (const dtsx::ObjectMetadataBlock& object :
-                     presentation.objects) {
-                    if (!object.object_id_available) {
-                        current_object_ids_complete = false;
-                        break;
-                    }
-                    current_object_ids.push_back(object.object_id);
-                }
+            have_current_object_presentation = true;
+            if (previous_objects.size() < presentation.objects.size()) {
+                previous_objects.resize(presentation.objects.size());
             }
-            for (std::size_t object_index = 0U;
-                 object_index < presentation.objects.size();
-                 ++object_index) {
-                dtsx::ObjectMetadataBlock& update =
-                    presentation.objects[object_index];
-                if (!update.metadata_present) {
-                    continue;
-                }
-                std::size_t state_index = object_state_.size();
-                if (update.object_id_available) {
-                    for (std::size_t candidate = 0U;
-                         candidate < object_state_.size();
-                         ++candidate) {
-                        if (object_state_[candidate]
-                                .object_id_available
-                            && object_state_[candidate].object_id
-                                == update.object_id) {
-                            state_index = candidate;
-                            break;
-                        }
+            // 60A90 gathers every primary F1 in binding/slot order, including shared IDs.
+            for (std::size_t index = 0; index < presentation.objects.size(); ++index) {
+                auto& update = presentation.objects[index];
+                auto& state = previous_objects[index];
+                if (update.metadata_present) {
+                    merge_object_update(std::move(update), state);
+                } else {
+                    state.presentation = update.presentation;
+                    if (update.object_id_available) {
+                        state.object_id_available = true;
+                        state.object_id = update.object_id;
                     }
-                } else if (object_index < object_state_.size()) {
-                    state_index = object_index;
+                    if (update.waveform_id_available) {
+                        state.waveform_id_available = true;
+                        state.waveform_id = update.waveform_id;
+                        state.waveform_channel_base_offset = update.waveform_channel_base_offset;
+                    }
+                    state.alternative_rendering_present = update.alternative_rendering_present;
                 }
-                if (state_index == object_state_.size()) {
-                    object_state_.emplace_back();
-                }
-                merge_object_update(
-                    std::move(update),
-                    object_state_[state_index]);
+                current_objects.push_back(state);
             }
         }
     }
-    if (have_current_object_presentation
-        && current_object_count < object_state_.size()) {
-        if (current_object_ids_complete) {
-            object_state_.erase(
-                std::remove_if(
-                    object_state_.begin(),
-                    object_state_.end(),
-                    [&current_object_ids](
-                        const dtsx::ObjectMetadataBlock& object) {
-                        if (!object.object_id_available) {
-                            return true;
-                        }
-                        return std::find(
-                                   current_object_ids.begin(),
-                                   current_object_ids.end(),
-                                   object.object_id)
-                            == current_object_ids.end();
-                    }),
-                object_state_.end());
-        } else {
-            object_state_.resize(current_object_count);
-        }
-    }
+    if (have_current_object_presentation) object_state_ = std::move(current_objects);
     decoded.metadata_speaker_activity_mask =
         metadata_speaker_activity_mask_;
     decoded.alternative_presentation_gain_present =

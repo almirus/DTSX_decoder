@@ -22,10 +22,8 @@ constexpr std::array<std::uint32_t, 4U> kStandardHeightSpeakerMasks = {{
 [[nodiscard]] std::vector<std::uint32_t>
 expand_speaker_activity_mask(std::uint32_t mask);
 
-// Physical LFE is activity 3 / speaker bit 5.  ACE encodes it as a
-// dedicated LFE stream, so bed mono/stereo waveform buses are packed in
-// expansion order with that speaker omitted.  ACEW object descriptors that
-// include LFE in their own mask still use expand_speaker_activity_mask.
+// Primary LFE physical speaker. ACEW treats activity 3 and 12 as LFE
+// groups; mono/stereo payloads select only non-LFE groups of matching width.
 constexpr std::uint32_t kPhysicalLfeSpeakerMask = 1U << 5U;
 
 [[nodiscard]] std::vector<std::uint32_t>

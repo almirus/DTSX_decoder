@@ -85,6 +85,9 @@ bool unpack_spatial_metadata(bitstream::Cursor& source,
             point.gain_code = per_source_gain
                 ? static_cast<std::uint8_t>(source.extract_unsigned(6U))
                 : static_cast<std::uint8_t>(61U);
+            if (point.gain_code > 61U) {
+                return false;
+            }
 
             if (config.fixed_distance) {
                 point.distance_code = 64U;
@@ -137,7 +140,7 @@ bool unpack_spatial_metadata(bitstream::Cursor& source,
             points.push_back(point);
         }
     }
-    return true;
+    return source.valid();
 }
 
 } // namespace dtsx

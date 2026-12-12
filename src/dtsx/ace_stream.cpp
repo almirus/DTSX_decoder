@@ -1,3 +1,5 @@
+#include "dtsx/ace_waveform_geometry.hpp"
+#include "dtsx/ace_registration.hpp"
 #include "dtsx/ace_stream.hpp"
 
 #include "dtsx/ace_bit_reader.hpp"
@@ -1026,7 +1028,8 @@ bool ace_temporal_hole_fill_process(
     const std::uint32_t plane_count =
         static_cast<std::uint32_t>(coefficients.size());
     if (plane_count == 0U || plane_count > 4U || band_count == 0U
-        || band_count > 22U) {
+        || band_count > 22U || bandwidth_mode > 3U
+        || (sample_rate != 44100U && sample_rate != 48000U)) {
         return false;
     }
     const std::uint32_t algorithm = short_transform ? 7U : 10U;
@@ -1036,6 +1039,32 @@ bool ace_temporal_hole_fill_process(
         history.set_algorithm(algorithm);
     }
     history.note_process(algorithm);
+    // Sony A5B98: CalcBlockSqNorms/FillHoles runs only for algorithm 7
+    // and coding != Off. Long and silence frames go directly to
+    // UpdateHistory. Scanning them with the short stride-8 lattice could
+    // read past the long plane and prevent the history from advancing.
+    if (algorithm == 10U || coding_mode == AceCodingMode::Off) {
+        std::vector<float> gains(static_cast<std::size_t>(plane_count) * 22U, 0.0F);
+        std::vector<std::int32_t> gains_q10(gains.size(), 0);
+        if (coding_mode != AceCodingMode::Off && lognorm_q10 != nullptr) {
+            for (std::uint32_t channel = 0U;
+                 channel < plane_count && channel < 2U; ++channel) {
+                for (std::uint32_t band = 0U; band < band_count; ++band) {
+                    const std::size_t index = channel * 22U + band;
+                    const std::int32_t q10 = ace_unnormalize_lognorm_q10(
+                        (*lognorm_q10)[channel][band], sample_rate, band);
+                    gains[index] = ace_thf_unnormalize_gain(q10);
+                    gains_q10[index] = q10 <= -32768
+                        ? 0 : ace_pow2_i32_native(q10, 10U, 10);
+                }
+            }
+        }
+        // Native long UpdateHistory shifts all 22 words, including zeros
+        // above the coded bandwidth; it does not clear the older tail.
+        history.update(gains, algorithm == 10U ? 22U : band_count);
+        history.update_a7(gains_q10, algorithm == 10U ? 22U : band_count);
+        return true;
+    }
     std::vector<std::vector<float>> norms;
     std::vector<std::vector<std::uint8_t>> active;
     (void)block_shift;
@@ -1302,26 +1331,14 @@ std::int32_t ace_prng_rand_in_range_i32(
 std::vector<std::uint32_t> ace_waveform_channel_masks(
     std::uint32_t speaker_activity_mask,
     std::uint32_t stream_index,
-    bool stereo) {
-    // DTSX2_ACEW_RegisterObjs stores one 12-byte descriptor and expands its
-    // activity mask through DTSX2_SPKRACTNUMCH_TABLE.  Streamset output is
-    // consequently indexed in the expanded physical-channel order, not by
-    // the ordinal activity bit.  Keep this mapping shared by the diagnostic
-    // and future native-free object bus paths.
-    // The homatic and TCL ARM builds use the same 20-entry table and the same
-    // RegisterStreamsets contract; only the temporary GetStreamsetOutputBuffer
-    // stack scratch size differs, so no platform-specific remap is required.
-    const std::vector<std::uint32_t> speakers =
-        dtsx::expand_speaker_activity_mask(speaker_activity_mask);
-    const std::size_t width = stereo ? 2U : 1U;
-    const std::size_t first = static_cast<std::size_t>(stream_index) * width;
-    std::vector<std::uint32_t> result(width, 0U);
-    for (std::size_t channel = 0U; channel < width; ++channel) {
-        const std::size_t index = first + channel;
-        if (index < speakers.size()) {
-            result[channel] = speakers[index];
-        }
-    }
+    bool stereo,
+    bool lfe) {
+    const auto speakers = expand_speaker_activity_mask(speaker_activity_mask);
+    const auto channels = ace_payload_physical_channels(
+        speaker_activity_mask, stream_index, stereo ? 2U : 1U, lfe);
+    std::vector<std::uint32_t> result(channels.size(), 0U);
+    for (std::size_t c = 0; c < channels.size(); ++c)
+        result[c] = speakers[channels[c]];
     return result;
 }
 
@@ -1329,19 +1346,22 @@ AceWaveformRegistration ace_make_waveform_registration(
     std::uint32_t stream_set_id,
     std::uint32_t stream_index,
     std::uint32_t speaker_activity_mask,
-    bool stereo) {
+    bool stereo,
+    bool lfe) {
     const std::vector<std::uint32_t> channels =
         ace_waveform_channel_masks(
-            speaker_activity_mask, stream_index, stereo);
+            speaker_activity_mask, stream_index, stereo, lfe);
     AceWaveformRegistration result;
     result.stream_set_id = stream_set_id;
     result.stream_index = stream_index;
     result.speaker_activity_mask = speaker_activity_mask;
-    result.first_channel = stream_index * (stereo ? 2U : 1U);
+    const auto physical_channels = ace_payload_physical_channels(
+        speaker_activity_mask, stream_index, stereo ? 2U : 1U, lfe);
+    result.first_channel = physical_channels.empty() ? 0xFFFFFFFFU
+        : physical_channels.front();
     result.channel_count = static_cast<std::uint32_t>(channels.size());
-    // Homatic ACEW marks activity 3/12 at the current expanded physical
-    // ordinal (v16), not on every channel in the descriptor.  Reconstruct
-    // those per-channel markers before selecting this stream's ordinal.
+    // Legacy export flags distinguish LFE activity bits. Native SDK markers
+    // use 1 for both; see AceStreamsetRegistration for that exact record.
     std::vector<std::uint8_t> all_relabel;
     all_relabel.reserve(dtsx::speaker_count_from_activity_mask(
         speaker_activity_mask));
@@ -1374,6 +1394,18 @@ AceWaveformRegistration ace_make_waveform_registration(
             || (result.relabel_flags[channel] & 2U) != 0U;
     }
     return result;
+}
+
+AceWaveformRegistration ace_make_waveform_registration(
+    std::uint32_t stream_set_id, std::uint32_t stream_index,
+    std::uint32_t speaker_activity_mask, bool stereo) {
+    return ace_make_waveform_registration(
+        stream_set_id, stream_index, speaker_activity_mask, stereo, false);
+}
+
+std::vector<std::uint32_t> ace_waveform_channel_masks(
+    std::uint32_t speaker_activity_mask, std::uint32_t stream_index, bool stereo) {
+    return ace_waveform_channel_masks(speaker_activity_mask, stream_index, stereo, false);
 }
 
 namespace {
@@ -1434,11 +1466,22 @@ bool read_primary_lognorms(
     const AceScalarMatrix* previous_q10 = previous != nullptr
             && previous->initialized
         ? &previous->primary_lognorm_q10 : nullptr;
-    return ace_scalar_dequant_coarse(
+    if (!ace_scalar_dequant_coarse(
         prefix.primary_lognorm_residual,
         previous_q10,
         control,
-        prefix.primary_lognorm_q10);
+        prefix.primary_lognorm_q10)) {
+        return false;
+    }
+    // Sony Process LABEL_26 clears the inactive persistent norm plane
+    // before CoarseDecode; sub_9CF44 preserves this sentinel in the
+    // allocation/unnormalization plane too. FineDecode/Finalize only
+    // update the active channel, so carry silence through every stage.
+    if (prefix.stereo && prefix.effective_channel_count == 1U) {
+        prefix.primary_lognorm_q10[1U - prefix.first_effective_channel]
+            .fill(-32768);
+    }
+    return true;
 }
 
 void enforce_block_change_range(
@@ -1518,7 +1561,7 @@ bool read_band_block_counts(
             }
         }
     }
-    const std::int32_t base_log = prefix.short_transform ? 3 : 0;
+    const std::int32_t base_log = prefix.short_transform ? 3 - static_cast<int>(prefix.stream_format) : 0;
     for (std::uint32_t band = 0U;
          band < prefix.effective_bands;
          ++band) {
@@ -1573,6 +1616,11 @@ bool read_stereo_allocation_header(
         return true;
     }
     if (prefix.coding_mode != AceCodingMode::Full) {
+        // Native does not read or overwrite cached M/S count in Left/Right.
+        // Independent frames reset that cache before decoding the header.
+        prefix.num_ms_mono_bands = prefix.predictive && previous != nullptr
+                && previous->initialized
+            ? (std::min)(prefix.effective_bands, previous->num_ms_mono_bands) : 0U;
         std::fill_n(
             prefix.stereo_coding.begin(), prefix.effective_bands, 2U);
         return true;
@@ -1621,7 +1669,10 @@ bool read_stereo_allocation_header(
             prefix.stereo_coding.begin(),
             non_ms_bands,
             mid_side != 0U ? 3U : 2U);
-        has_left_right = mid_side == 0U && non_ms_bands != 0U;
+        // BitAllocation_Process keeps this syntax flag even when every
+        // band is M/S mono. LABEL_221 still consumes the LR all-equal bit
+        // with zero frequency regions.
+        has_left_right = mid_side == 0U;
     } else {
         for (std::uint32_t band = 0U; band < non_ms_bands; ++band) {
             std::uint32_t mid_side = 0U;
@@ -1701,6 +1752,18 @@ bool read_allocation_header(
     }
     prefix.num_coded_bands = prefix.effective_bands - noncoded;
     if (prefix.num_coded_bands == 0U) {
+        // Sony BitAllocation_Process zero-coded branch selects direct L/R
+        // for a registered stereo stream without reading stereo controls.
+        // BandDequant still walks these bands with zero VQ allocation.
+        if (prefix.stereo) {
+            std::fill_n(prefix.stereo_coding.begin(),
+                prefix.effective_bands, 2U);
+            // The zero-coded branch skips the M/S header, preserving a1+8
+            // in predictive frames. Clearing it shifts the next stereo header.
+            prefix.num_ms_mono_bands = prefix.predictive && previous != nullptr
+                    && previous->initialized
+                ? (std::min)(prefix.effective_bands, previous->num_ms_mono_bands) : 0U;
+        }
         prefix.allocation_model_parameter = 0;
         return true;
     }
@@ -1990,8 +2053,21 @@ bool read_allocation_difference(
         const std::uint32_t alphabet = static_cast<std::uint32_t>(
             maximum_delta[band] - minimum_delta[band] + 1);
         std::uint32_t encoded = 0U;
-        if (!read_ace_golomb(source, alphabet, parameter, encoded)) {
-            return false;
+        if (parameter >= ace_num_bits(alphabet - 1U) - 1U) {
+            if (!read_ace_uniform(source, alphabet, encoded)) {
+                return false;
+            }
+        } else {
+            // C80E0 -> C3180 -> finite Golomb permits the last Rice bucket
+            // to exceed the alphabet. Center mapping and the signed clamp
+            // below handle it; the checked general reader rejects it early.
+            std::uint32_t low = 0U, high = 0U;
+            if (!source.read(parameter, low)
+                || !read_ace_unary(source,
+                    1U + ((alphabet - 1U) >> parameter), high)) {
+                return false;
+            }
+            encoded = low | (high << parameter);
         }
         const std::uint32_t mapped = center_map(
             alphabet,
@@ -2015,7 +2091,8 @@ void split_refinement_allocation(
     const AceStreamPrefix& prefix,
     const AllocationTables& tables,
     std::array<std::uint32_t, 22>& allocation,
-    std::array<std::uint32_t, 22>& refinement) noexcept {
+    std::array<std::uint32_t, 22>& refinement,
+    const unsigned format = 0U) noexcept {
     static constexpr std::array<std::int16_t, 22> kRefinementDeltaQ10{
         384, 384, 384, 384, 384, 384, 384, 384,
         512, 512, 512, 640, 640, 640, 640, 696, 752, 808,
@@ -2031,8 +2108,10 @@ void split_refinement_allocation(
             std::min<std::int32_t>(combined, tables.maximum[band]));
         carry = combined - static_cast<std::int32_t>(allocation[band]);
 
+        // C747E / DTSAce_GetBandSize applies stream format here. The
+        // allocation maxima, step tables and log correction stay unshifted.
         const std::int32_t band_size = static_cast<std::int32_t>(
-            tables.band_size[band]);
+            tables.band_size[band] >> (format & 31U));
         const std::int32_t channels = static_cast<std::int32_t>(
             prefix.effective_channel_count);
         const std::int32_t bin_bits_q10 =
@@ -2049,8 +2128,11 @@ void split_refinement_allocation(
                 (static_cast<std::int64_t>(bin_bits_q10)
                     * kRefinementDeltaQ10[band] * multiplier) >> 10U);
         }
-        const std::int64_t numerator = static_cast<std::int64_t>(
-            bin_bits_q10 + 2 * estimate_q10) << 9U;
+        // C7501..C7509 uses LEA/SHL in EAX before signed IDIV.
+        // In particular the high44.1k stereo bands can wrap negative here;
+        // widening the numerator changes the native refinement budget.
+        const auto numerator = static_cast<std::int32_t>(
+            static_cast<std::uint32_t>(bin_bits_q10 + 2 * estimate_q10) << 9U);
         std::int32_t refinement_bits = static_cast<std::int32_t>(
             (numerator / bin_bits_q10) >> 10U);
         refinement_bits = std::clamp(refinement_bits, 0, 8);
@@ -2083,7 +2165,8 @@ std::uint32_t allocation_model_step(
     const AllocationTables& tables,
     std::int32_t first_bin_q10,
     const std::array<std::int32_t, 22>& adjustments,
-    std::array<std::uint32_t, 22>& output) noexcept {
+    std::array<std::uint32_t, 22>& output,
+    const unsigned format = 0U) noexcept {
     const std::uint32_t guaranteed = prefix.effective_channel_count;
     output.fill(guaranteed);
     std::int32_t band_bin_q10 = first_bin_q10;
@@ -2094,7 +2177,7 @@ std::uint32_t allocation_model_step(
         if (band > 19U) {
             effective_bin_q10 -= 1024;
         }
-        const std::uint32_t band_size = tables.band_size[band];
+        const std::uint32_t band_size = tables.band_size[band] >> (format & 31U);
         std::uint32_t value = static_cast<std::uint32_t>(
             (static_cast<std::uint64_t>(prefix.effective_channel_count)
                 * static_cast<std::uint32_t>(
@@ -2245,7 +2328,7 @@ std::array<std::int32_t, 22> compute_lognorm_adjustments(
             static_cast<std::int32_t>(
                 (static_cast<std::int64_t>(levels[band])
                     * prefix.effective_channel_count
-                    * tables.band_size[band]) >> 10U),
+                    * (tables.band_size[band] >> prefix.stream_format)) >> 10U),
             tables.maximum[band]);
         total += levels[band];
     }
@@ -2270,11 +2353,93 @@ bool derive_allocation(
     std::uint32_t total_stream_bits,
     const AceStreamPrefixState* previous,
     AceStreamPrefix& prefix) noexcept {
-    if (prefix.allocation_model > 4U) {
+    if (prefix.num_coded_bands == 0U) {
+        // Sony zero-coded branch fills a7 with word_1E752E[a9-1],
+        // where a9 is the registered width. LABEL_45 transfers all of it
+        // into fine refinement using the active width (a1+164).
+        // Left/Right stereo therefore has two fine bits per band here.
+        const std::uint32_t registered = prefix.stereo ? 2U : 1U;
+        prefix.raw_allocation.fill(registered);
+        prefix.allocation.fill(0U);
+        prefix.refinement_allocation.fill(0U);
+        std::fill_n(prefix.refinement_allocation.begin(), prefix.effective_bands,
+            registered / prefix.effective_channel_count);
+        prefix.allocation_total_bits = registered * prefix.effective_bands;
         return true;
     }
     const AllocationTables tables = allocation_tables(
         sample_rate, prefix.effective_channel_count);
+    if (prefix.allocation_model == 5U) {
+        // Sony BitAllocation_Process case 5. The quantizer is a finite
+        // unary symbol 0..6; the next bit selects a foundation curve.
+        std::uint32_t shift = 0U;
+        if (!read_ace_unary(source, 7U, shift)) {
+            return false;
+        }
+        const std::size_t quantizer_end = source.position();
+        std::uint32_t use_foundation = 0U;
+        if (!source.read(1U, use_foundation)) {
+            return false;
+        }
+        const std::uint32_t guaranteed = prefix.effective_channel_count;
+        std::array<std::uint16_t, 22> limits = tables.maximum;
+        std::array<std::uint32_t, 22> foundation{};
+        prefix.allocation_model_parameter = 0;
+        if (use_foundation != 0U) {
+            std::uint32_t encoded = 0U;
+            if (prefix.predictive) {
+                if (!read_ace_unary(source, 21U, encoded)) {
+                    return false;
+                }
+                const std::int32_t previous_parameter = previous != nullptr
+                        && previous->initialized
+                    ? previous->allocation_model_parameter : 0;
+                encoded = center_map(21U, static_cast<std::uint32_t>(
+                    std::clamp(previous_parameter, -10, 10) + 10), encoded);
+            } else if (!read_ace_uniform(source, 21U, encoded)) {
+                return false;
+            }
+            prefix.allocation_model_parameter = static_cast<std::int32_t>(encoded) - 10;
+            const std::int32_t overhead = (guaranteed == 1U ? 60 : 72)
+                - static_cast<std::int32_t>(prefix.num_coded_bands * shift);
+            const std::int64_t budget = static_cast<std::int64_t>(total_stream_bits)
+                - static_cast<std::int64_t>(quantizer_end) - (std::max)(overhead, 0);
+            std::int32_t low = 0, high = 8192;
+            const std::array<std::int32_t, 22> no_adjustment{};
+            for (std::uint32_t iteration = 0U; iteration < 13U; ++iteration) {
+                const std::int32_t middle = (low + high) >> 1U;
+                if (allocation_model_step(prefix, tables, middle,
+                        no_adjustment, foundation, prefix.stream_format) > budget) {
+                    high = middle;
+                } else {
+                    low = middle;
+                }
+            }
+            (void)allocation_model_step(prefix, tables, low, no_adjustment, foundation, prefix.stream_format);
+        }
+        // Both paths subtract the guaranteed width from maximum symbols;
+        // the foundation path also subtracts it from the curve.
+        for (std::uint32_t band = 0U; band < prefix.effective_bands; ++band) {
+            limits[band] = static_cast<std::uint16_t>(limits[band] - guaranteed);
+            if (use_foundation != 0U) {
+                foundation[band] -= guaranteed;
+            }
+        }
+        if (!ace_unpack_direct_allocation(source, limits,
+                use_foundation != 0U ? &foundation : nullptr,
+                prefix.num_coded_bands, shift, prefix.allocation)) {
+            return false;
+        }
+        prefix.allocation_total_bits = 0U;
+        for (std::uint32_t band = 0U; band < prefix.effective_bands; ++band) {
+            prefix.allocation[band] += guaranteed;
+            prefix.allocation_total_bits += prefix.allocation[band];
+        }
+        prefix.raw_allocation = prefix.allocation;
+        split_refinement_allocation(prefix, tables,
+            prefix.allocation, prefix.refinement_allocation, prefix.stream_format);
+        return true;
+    }
     std::array<std::int32_t, 22> adjustments = prefix.allocation_delta;
     if (prefix.allocation_model == 0U
         || prefix.allocation_model == 2U
@@ -2298,14 +2463,21 @@ bool derive_allocation(
     }
     prefix.allocation_adjustment = adjustments;
     if (prefix.allocation_model == 4U) {
-        if (previous == nullptr || !previous->initialized
+        // BitAllocation_Process resets a1+12/148 and the coded-band count
+        // before dispatching model 4 when SetCommonParams requests reset.
+        // This reference uses registered width (a9), including inactive L/R.
+        // A reset payload can still select differential allocation coding.
+        std::array<std::uint32_t, 22> reset_reference{};
+        const std::uint32_t registered = prefix.stereo ? 2U : 1U;
+        reset_reference.fill(registered);
+        if ((prefix.predictive && (previous == nullptr || !previous->initialized))
             || !read_allocation_difference(
                 source,
                 prefix,
                 tables,
-                previous->raw_allocation,
-                previous->num_coded_bands,
-                previous->guaranteed_allocation,
+                prefix.predictive ? previous->raw_allocation : reset_reference,
+                prefix.predictive ? previous->num_coded_bands : prefix.effective_bands,
+                prefix.predictive ? previous->guaranteed_allocation : registered,
                 prefix.allocation)) {
             return false;
         }
@@ -2317,7 +2489,7 @@ bool derive_allocation(
         }
         prefix.raw_allocation = prefix.allocation;
         split_refinement_allocation(
-            prefix, tables, prefix.allocation, prefix.refinement_allocation);
+            prefix, tables, prefix.allocation, prefix.refinement_allocation, prefix.stream_format);
         return true;
     }
     std::int32_t low = 0;
@@ -2344,7 +2516,7 @@ bool derive_allocation(
         }
         const std::uint32_t total = allocation_model_step(
             prefix, tables, middle, adjustments,
-            prefix.allocation);
+            prefix.allocation, prefix.stream_format);
         if (total > budget) {
             high = middle;
         } else {
@@ -2371,7 +2543,7 @@ bool derive_allocation(
     }
     (void)final_budget;
     prefix.allocation_total_bits = allocation_model_step(
-        prefix, tables, low, adjustments, prefix.allocation);
+        prefix, tables, low, adjustments, prefix.allocation, prefix.stream_format);
     if (prefix.allocation_model == 3U) {
         const auto reference = prefix.allocation;
         if (!read_allocation_difference(
@@ -2393,7 +2565,7 @@ bool derive_allocation(
     }
     prefix.raw_allocation = prefix.allocation;
     split_refinement_allocation(
-        prefix, tables, prefix.allocation, prefix.refinement_allocation);
+        prefix, tables, prefix.allocation, prefix.refinement_allocation, prefix.stream_format);
     return true;
 }
 
@@ -2601,6 +2773,69 @@ void ace_temporal_hole_fill_apply_bit_alloc_threshold_q30(
     }
 }
 
+bool ace_unpack_direct_allocation(
+    AceBitReader& source,
+    const std::array<std::uint16_t, 22>& limits,
+    const std::array<std::uint32_t, 22>* foundation,
+    const std::uint32_t coded_bands,
+    const std::uint32_t quantization_shift,
+    std::array<std::uint32_t, 22>& output) noexcept {
+    if (coded_bands == 0U || coded_bands > 22U || quantization_shift > 6U) {
+        return false;
+    }
+    std::array<std::uint32_t, 22> alphabets{};
+    std::uint32_t maximum = 0U;
+    for (std::uint32_t band = 0U; band < coded_bands; ++band) {
+        alphabets[band] = (limits[band] >> quantization_shift) + 1U;
+        maximum = (std::max)(maximum, alphabets[band]);
+    }
+    const std::uint32_t parameter_alphabet = ace_num_bits(maximum - 1U);
+    if (parameter_alphabet < 2U) {
+        return false;
+    }
+    std::uint32_t parameter = 0U;
+    if (!read_ace_uniform(source, parameter_alphabet, parameter)) {
+        return false;
+    }
+    // The top symbol selects uniform coding by stepping over the last Rice k.
+    if (parameter_alphabet != 0U && parameter == parameter_alphabet - 1U) {
+        ++parameter;
+    }
+    std::array<std::uint32_t, 22> decoded{};
+    for (std::uint32_t band = 0U; band < coded_bands; ++band) {
+        const std::uint32_t alphabet = alphabets[band];
+        std::uint32_t symbol = 0U;
+        if (alphabet > 1U) {
+            const std::uint32_t width = ace_num_bits(alphabet - 1U) - 1U;
+            if (parameter >= width) {
+                if (!read_ace_uniform(source, alphabet, symbol)) {
+                    return false;
+                }
+            } else {
+                // Native finite Golomb permits the final Rice bucket to
+                // extend past the alphabet; sub_A5650 wraps it modulo the
+                // alphabet. The checked general reader rejects that bucket.
+                std::uint32_t low = 0U, high = 0U;
+                if (!source.read(parameter, low)
+                    || !read_ace_unary(source,
+                        1U + ((alphabet - 1U) >> parameter), high)) {
+                    return false;
+                }
+                symbol = low | (high << parameter);
+            }
+        }
+        const std::int32_t delta = foundation != nullptr
+            ? negative_rice_map(symbol) : static_cast<std::int32_t>(symbol);
+        const std::int64_t base = foundation != nullptr
+            ? (*foundation)[band] >> quantization_shift : 0U;
+        const std::int64_t value = base + delta;
+        const std::int64_t wrapped = (value % alphabet + alphabet) % alphabet;
+        decoded[band] = static_cast<std::uint32_t>(wrapped) << quantization_shift;
+    }
+    output = decoded;
+    return true;
+}
+
 AceStreamParseResult parse_ace_stream_prefix(
     const std::uint8_t* bytes,
     std::size_t size,
@@ -2610,8 +2845,22 @@ AceStreamParseResult parse_ace_stream_prefix(
     std::uint32_t bandwidth_mode,
     const AceStreamPrefixState* previous,
     AceStreamPrefixState& state,
-    AceStreamPrefix& prefix) noexcept {
+    AceStreamPrefix& prefix,
+    bool forced_off) noexcept {
+    return parse_ace_stream_prefix(bytes, size, stereo, predictive, sample_rate,
+        bandwidth_mode, previous, state, prefix, forced_off, 1024U);
+}
+
+AceStreamParseResult parse_ace_stream_prefix(
+    const std::uint8_t* bytes, std::size_t size, bool stereo, bool predictive,
+    std::uint32_t sample_rate, std::uint32_t bandwidth_mode,
+    const AceStreamPrefixState* previous, AceStreamPrefixState& state,
+    AceStreamPrefix& prefix, bool forced_off, std::uint32_t stream_samples) noexcept {
     prefix = {};
+    AceWaveformGeometry geometry;
+    if (!geometry.initialize(sample_rate, stream_samples, 7U)) return AceStreamParseResult::Invalid;
+    prefix.stream_samples = stream_samples;
+    prefix.stream_format = geometry.format;
     if (bytes == nullptr || size == 0U || bandwidth_mode > 3U
         || (sample_rate != 44100U && sample_rate != 48000U)
         || size > std::numeric_limits<std::uint32_t>::max()) {
@@ -2628,7 +2877,11 @@ AceStreamParseResult parse_ace_stream_prefix(
         prefix.previous_lognorm_q10 = previous->primary_lognorm_q10;
     }
     std::uint32_t value = 0U;
-    if (!read_ace_unary(source, 4U, value) || value > 3U) {
+    if (forced_off) {
+        // CA150 config[1] selects ProcessSilence without consuming the
+        // coding-mode symbol. Bitstream initialization still validates input.
+        value = static_cast<std::uint32_t>(AceCodingMode::Off);
+    } else if (!read_ace_unary(source, 4U, value) || value > 3U) {
         return AceStreamParseResult::Invalid;
     }
     prefix.coding_mode = static_cast<AceCodingMode>(value);
@@ -2641,43 +2894,48 @@ AceStreamParseResult parse_ace_stream_prefix(
             prefix.coding_mode == AceCodingMode::Left ? 0U : 1U;
         prefix.effective_channel_count = 1U;
     }
-    if (!source.read(1U, value)) {
-        return AceStreamParseResult::Invalid;
-    }
-    prefix.lts_enabled = value != 0U;
-    if (prefix.lts_enabled) {
-        const bool differential = predictive && previous != nullptr
-            && previous->initialized && previous->lts_lag != 0U;
-        if (differential) {
-            std::uint32_t encoded = 0U;
-            if (!read_ace_golomb_limited(
-                    source, 1020U, 4U, 127U, encoded)) {
-                return AceStreamParseResult::Invalid;
-            }
-            prefix.lts_lag = modular(
-                static_cast<std::int64_t>(previous->lts_lag)
-                    + negative_rice_map(encoded),
-                3U,
-                1022U);
-            prefix.lts_lag_bits_consumed = source.position();
-            if (!source.read(1U, value)) {
-                return AceStreamParseResult::Invalid;
-            }
-            prefix.lts_filter_reused = value != 0U;
-            if (value == 0U) {
-                if (!read_ace_uniform(source, 29U, prefix.lts_filter_index)) {
+    // Sony Process branches directly to ProcessSilence for coding==1.
+    // No LTS enable/lag/index bits exist in an Off payload; ProcessSilence
+    // clears the current LTS controls instead of reusing the previous ones.
+    if (prefix.coding_mode != AceCodingMode::Off) {
+        if (!source.read(1U, value)) {
+            return AceStreamParseResult::Invalid;
+        }
+        prefix.lts_enabled = value != 0U;
+        if (prefix.lts_enabled) {
+            const bool differential = predictive && previous != nullptr
+                && previous->initialized && previous->lts_lag != 0U;
+            if (differential) {
+                std::uint32_t encoded = 0U;
+                if (!read_ace_golomb_limited(
+                        source, 1020U, 4U, 127U, encoded)) {
                     return AceStreamParseResult::Invalid;
                 }
+                prefix.lts_lag = modular(
+                    static_cast<std::int64_t>(previous->lts_lag)
+                        + negative_rice_map(encoded),
+                    3U,
+                    1022U);
+                prefix.lts_lag_bits_consumed = source.position();
+                if (!source.read(1U, value)) {
+                    return AceStreamParseResult::Invalid;
+                }
+                prefix.lts_filter_reused = value != 0U;
+                if (value == 0U) {
+                    if (!read_ace_uniform(source, 29U, prefix.lts_filter_index)) {
+                        return AceStreamParseResult::Invalid;
+                    }
+                } else {
+                    prefix.lts_filter_index = previous->lts_filter_index;
+                }
             } else {
-                prefix.lts_filter_index = previous->lts_filter_index;
+                if (!read_ace_uniform(source, 1020U, prefix.lts_lag)
+                    || !read_ace_uniform(
+                        source, 29U, prefix.lts_filter_index)) {
+                    return AceStreamParseResult::Invalid;
+                }
+                prefix.lts_lag += 3U;
             }
-        } else {
-            if (!read_ace_uniform(source, 1020U, prefix.lts_lag)
-                || !read_ace_uniform(
-                    source, 29U, prefix.lts_filter_index)) {
-                return AceStreamParseResult::Invalid;
-            }
-            prefix.lts_lag += 3U;
         }
     }
     prefix.lts_bits_consumed = source.position();
@@ -2745,21 +3003,39 @@ AceStreamParseResult parse_ace_stream_prefix(
                 static_cast<std::uint32_t>(size * 8U),
                 previous,
                 prefix)) {
+            prefix.allocation_bits_consumed = source.position();
             return AceStreamParseResult::Invalid;
         }
         prefix.parsed_stage = 7U;
         prefix.allocation_bits_consumed = source.position();
+        // Native BitAllocation_Process subtracts all VQ + fine widths from
+        // the remaining physical payload and rejects negative budget.
+        std::uint64_t required = 0U;
+        for (std::uint32_t band = 0U; band < prefix.effective_bands; ++band) {
+            required += prefix.allocation[band]
+                + static_cast<std::uint64_t>(prefix.refinement_allocation[band])
+                    * prefix.effective_channel_count;
+        }
+        if (required > source.bits_left()) {
+            return AceStreamParseResult::Invalid;
+        }
+        const std::uint64_t initial_balance = source.bits_left() - required;
+        if (initial_balance > static_cast<std::uint64_t>(
+                std::numeric_limits<std::int32_t>::max())) {
+            return AceStreamParseResult::Invalid;
+        }
+        prefix.allocation_initial_balance = static_cast<std::int32_t>(initial_balance);
         if (!read_lognorm_refinement(source, prefix)) {
             prefix.refinement_bits_consumed = source.position();
             return AceStreamParseResult::Invalid;
         }
         prefix.parsed_stage = 8U;
-    } else if (source.bits_left() >= 8U) {
-        return AceStreamParseResult::Invalid;
     }
     if (prefix.bits_consumed == 0U) {
         prefix.bits_consumed = source.position();
     }
+    if (!geometry.initialize(sample_rate, stream_samples, prefix.short_transform ? 7U : 10U))
+        return AceStreamParseResult::Invalid;
     prefix.spectral_payload_bit_offset = source.position();
     prefix.spectral_payload_bits_remaining = source.bits_left();
     state.initialized = true;
@@ -2792,6 +3068,29 @@ AceStreamParseResult parse_ace_stream_prefix(
         }
     }
     return AceStreamParseResult::Complete;
+}
+
+bool commit_ace_stream_lognorm(
+    AceStreamPrefixState& state,
+    const AceStreamPrefix& prefix,
+    const std::array<std::array<std::int32_t, 22>, 2>& finalized) noexcept {
+    if (!state.initialized || prefix.coding_mode == AceCodingMode::Off
+        || prefix.first_effective_channel >= 2U
+        || prefix.effective_channel_count == 0U
+        || prefix.effective_channel_count > 2U - prefix.first_effective_channel
+        || prefix.effective_bands > 22U) {
+        return false;
+    }
+    // Sony CoarseDecode and Finalize operate on the same persistent v26
+    // plane. sub_9CF44 adds mean lognorm into a different output plane;
+    // those gains must never be fed back into the next CoarseDecode.
+    for (std::uint32_t channel = prefix.first_effective_channel;
+         channel < prefix.first_effective_channel + prefix.effective_channel_count;
+         ++channel) {
+        std::copy_n(finalized[channel].begin(), prefix.effective_bands,
+            state.primary_lognorm_q10[channel].begin());
+    }
+    return true;
 }
 
 std::uint32_t ace_stream_band_size(
